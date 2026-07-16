@@ -1,0 +1,133 @@
+package raft
+
+import (
+	"log/slog"
+	"math/rand"
+	"sync"
+	"time"
+)
+
+// Node is one member of a Raft cluster.
+//
+// All mutable state lives behind mu. The rule that keeps this simple: never
+// hold mu while sending an RPC. Outbound calls copy what they need, release the
+// lock, send, then re-acquire to apply the reply — re-checking the term,
+// because anything could have happened in between.
+type Node struct {
+	id        NodeID
+	peers     []NodeID
+	cfg       Config
+	logger    *slog.Logger
+	storage   Storage
+	transport Transport
+
+	mu   sync.Mutex
+	role Role
+
+	// Persistent state. These must be on disk before the node acts on them.
+	currentTerm Term
+	votedFor    NodeID
+	rlog        *Log
+
+	// Volatile state, rebuilt after a restart.
+	commitIndex Index
+	lastApplied Index
+	leaderID    NodeID
+
+	// Leader state, reset on every election win.
+	nextIndex  map[NodeID]Index
+	matchIndex map[NodeID]Index
+
+	electionDeadline time.Time
+	rng              *rand.Rand
+
+	stopOnce sync.Once
+	stopped  chan struct{}
+	wg       sync.WaitGroup
+}
+
+// New builds a node and restores whatever the storage layer kept from the last
+// run. It does not start any goroutines; call Start for that.
+func New(cfg Config) (*Node, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	seed := cfg.Seed
+	if seed == 0 {
+		seed = time.Now().UnixNano()
+	}
+
+	n := &Node{
+		id:         cfg.ID,
+		peers:      append([]NodeID(nil), cfg.Peers...),
+		cfg:        cfg,
+		logger:     cfg.Logger.With("node", cfg.ID),
+		storage:    cfg.Storage,
+		transport:  cfg.Transport,
+		role:       Follower,
+		rlog:       newLog(),
+		nextIndex:  make(map[NodeID]Index),
+		matchIndex: make(map[NodeID]Index),
+		rng:        rand.New(rand.NewSource(seed)),
+		stopped:    make(chan struct{}),
+	}
+
+	hard, entries, err := n.storage.Load()
+	if err != nil {
+		return nil, err
+	}
+	n.currentTerm = hard.Term
+	n.votedFor = hard.VotedFor
+	n.rlog.append(entries...)
+
+	if len(entries) > 0 {
+		n.logger.Info("restored from storage",
+			"term", n.currentTerm, "entries", len(entries), "last_index", n.rlog.lastIndex())
+	}
+	return n, nil
+}
+
+// ID reports this node's identity.
+func (n *Node) ID() NodeID { return n.id }
+
+// quorum is the number of nodes that must agree, counting this one.
+func (n *Node) quorum() int { return (len(n.peers)+1)/2 + 1 }
+
+// Status is a point-in-time view of a node, for dashboards and tests.
+type Status struct {
+	ID          NodeID
+	Role        Role
+	Term        Term
+	Leader      NodeID
+	CommitIndex Index
+	LastApplied Index
+	LastIndex   Index
+}
+
+func (n *Node) Status() Status {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return Status{
+		ID:          n.id,
+		Role:        n.role,
+		Term:        n.currentTerm,
+		Leader:      n.leaderID,
+		CommitIndex: n.commitIndex,
+		LastApplied: n.lastApplied,
+		LastIndex:   n.rlog.lastIndex(),
+	}
+}
+
+// persist writes the hard state. Callers must hold mu.
+func (n *Node) persist() {
+	hs := HardState{Term: n.currentTerm, VotedFor: n.votedFor}
+	if err := n.storage.SaveHardState(hs); err != nil {
+		// There is no safe way to continue: acting on state we failed to record
+		// is exactly what breaks Raft's guarantees.
+		n.logger.Error("could not persist hard state", "err", err)
+		panic("raft: storage failure: " + err.Error())
+	}
+}
