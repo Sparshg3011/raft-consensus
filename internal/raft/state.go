@@ -1,0 +1,62 @@
+package raft
+
+import "time"
+
+// resetElectionTimer picks a new deadline uniformly from
+// [ElectionTimeout, 2*ElectionTimeout). The randomness is what stops every
+// follower from campaigning at the same instant and splitting the vote forever.
+//
+// Caller must hold mu.
+func (n *Node) resetElectionTimer() {
+	base := n.cfg.ElectionTimeout
+	n.electionDeadline = time.Now().Add(base + time.Duration(n.rng.Int63n(int64(base))))
+}
+
+// becomeFollower steps down. If term is newer than ours we adopt it and forget
+// who we voted for, since a vote only applies to the term it was cast in.
+//
+// Caller must hold mu.
+func (n *Node) becomeFollower(term Term, leader NodeID) {
+	stale := term > n.currentTerm
+	if stale {
+		n.currentTerm = term
+		n.votedFor = ""
+	}
+	if n.role != Follower {
+		n.logger.Info("stepping down", "was", n.role, "term", term)
+		n.role = Follower
+	}
+	n.leaderID = leader
+	if stale {
+		n.persist()
+	}
+}
+
+// becomeCandidate bumps the term and votes for itself.
+//
+// Caller must hold mu.
+func (n *Node) becomeCandidate() {
+	n.role = Candidate
+	n.currentTerm++
+	n.votedFor = n.id
+	n.leaderID = ""
+	n.persist()
+	n.resetElectionTimer()
+	n.logger.Info("starting election", "term", n.currentTerm)
+}
+
+// becomeLeader takes over after winning a majority. nextIndex starts optimistic
+// (just past our own log) and walks backwards as followers reject; matchIndex
+// starts at zero because nothing is confirmed yet.
+//
+// Caller must hold mu.
+func (n *Node) becomeLeader() {
+	n.role = Leader
+	n.leaderID = n.id
+	next := n.rlog.lastIndex() + 1
+	for _, p := range n.peers {
+		n.nextIndex[p] = next
+		n.matchIndex[p] = 0
+	}
+	n.logger.Info("elected leader", "term", n.currentTerm, "last_index", n.rlog.lastIndex())
+}
