@@ -59,4 +59,9 @@ func (n *Node) becomeLeader() {
 		n.matchIndex[p] = 0
 	}
 	n.logger.Info("elected leader", "term", n.currentTerm, "last_index", n.rlog.lastIndex())
+
+	// Announce immediately rather than waiting for the next tick, so followers
+	// stop their election timers as soon as possible.
+	n.heartbeatDue = time.Now().Add(n.cfg.HeartbeatInterval)
+	n.broadcastAppendEntries()
 }

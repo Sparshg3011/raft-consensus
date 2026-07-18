@@ -39,6 +39,7 @@ type Node struct {
 	matchIndex map[NodeID]Index
 
 	electionDeadline time.Time
+	heartbeatDue     time.Time
 	rng              *rand.Rand
 
 	stopOnce sync.Once

@@ -51,11 +51,17 @@ func (n *Node) tick() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
+	now := time.Now()
+
 	if n.role == Leader {
+		if now.After(n.heartbeatDue) {
+			n.heartbeatDue = now.Add(n.cfg.HeartbeatInterval)
+			n.broadcastAppendEntries()
+		}
 		return
 	}
 	// No word from a leader in a while, so assume there isn't one and run.
-	if time.Now().After(n.electionDeadline) {
+	if now.After(n.electionDeadline) {
 		n.campaign()
 	}
 }
