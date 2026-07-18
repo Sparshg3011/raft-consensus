@@ -1,5 +1,136 @@
 package raft
 
+import "context"
+
+// broadcastAppendEntries pushes the log out to every peer. With no new entries
+// to send this is just a heartbeat, which is what keeps followers from starting
+// elections.
+//
+// Caller must hold mu.
+func (n *Node) broadcastAppendEntries() {
+	for _, peer := range n.peers {
+		n.replicateTo(peer)
+	}
+}
+
+// replicateTo sends one peer whatever the leader thinks it is missing.
+//
+// nextIndex is only a guess. It starts optimistically at the end of our log and
+// walks backwards each time the follower rejects, until the two logs line up.
+//
+// Caller must hold mu.
+func (n *Node) replicateTo(peer NodeID) {
+	next := n.nextIndex[peer]
+	if next < n.rlog.firstIndex() {
+		next = n.rlog.firstIndex()
+	}
+
+	prevIndex := next - 1
+	prevTerm, ok := n.rlog.term(prevIndex)
+	if !ok {
+		// The entry before what this peer needs has already been compacted
+		// away, so there is nothing to send from the log.
+		return
+	}
+
+	term := n.currentTerm
+	args := &AppendEntriesArgs{
+		Term:         term,
+		LeaderID:     n.id,
+		PrevLogIndex: prevIndex,
+		PrevLogTerm:  prevTerm,
+		Entries:      n.rlog.from(next),
+		LeaderCommit: n.commitIndex,
+	}
+
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+
+		ctx, cancel := context.WithTimeout(context.Background(), n.cfg.ElectionTimeout)
+		defer cancel()
+
+		reply, err := n.transport.AppendEntries(ctx, peer, args)
+		if err != nil {
+			return // retried on the next heartbeat
+		}
+
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		n.handleAppendReply(peer, args, reply)
+	}()
+}
+
+// handleAppendReply folds one follower's answer back into leader state.
+//
+// Caller must hold mu.
+func (n *Node) handleAppendReply(peer NodeID, args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	if reply.Term > n.currentTerm {
+		n.becomeFollower(reply.Term, "")
+		return
+	}
+	// A reply to a request we sent in an earlier term, or before we were
+	// deposed. It says nothing about the present, so drop it.
+	if n.role != Leader || n.currentTerm != args.Term {
+		return
+	}
+
+	if reply.Success {
+		// Derive the match point from what we sent, not from the log as it
+		// stands now — it may have grown while this request was in flight.
+		match := args.PrevLogIndex + Index(len(args.Entries))
+		if match > n.matchIndex[peer] {
+			n.matchIndex[peer] = match
+			n.nextIndex[peer] = match + 1
+		}
+		return
+	}
+
+	n.nextIndex[peer] = n.backoffIndex(reply)
+}
+
+// backoffIndex turns a rejection into the next index worth trying. The naive
+// version steps back one index per round trip; the conflict hint lets us skip a
+// whole term at a time, which matters when a follower has been away for a while.
+//
+// Caller must hold mu.
+func (n *Node) backoffIndex(reply *AppendEntriesReply) Index {
+	if reply.ConflictIndex == 0 {
+		return 1
+	}
+	// No conflicting term reported: the follower's log is simply too short, so
+	// resume from where it ends.
+	if reply.ConflictTerm == 0 {
+		return reply.ConflictIndex
+	}
+	// We do have entries in that term. Everything up to our last one is common
+	// ground, so retry from just after it.
+	if last, ok := n.lastIndexOfTerm(reply.ConflictTerm); ok {
+		return last + 1
+	}
+	// We never held that term at all, so skip the follower's entire run of it.
+	return reply.ConflictIndex
+}
+
+// lastIndexOfTerm finds our final entry in a given term.
+//
+// Caller must hold mu.
+func (n *Node) lastIndexOfTerm(term Term) (Index, bool) {
+	for i := n.rlog.lastIndex(); i >= n.rlog.firstIndex(); i-- {
+		t, ok := n.rlog.term(i)
+		if !ok {
+			break
+		}
+		if t == term {
+			return i, true
+		}
+		if t < term {
+			break // terms only decrease going backwards, so it isn't here
+		}
+	}
+	return 0, false
+}
+
 // HandleAppendEntries is the follower side of replication. It is also the
 // heartbeat: a request with no entries still proves a leader is alive.
 //
