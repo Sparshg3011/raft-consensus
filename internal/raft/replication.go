@@ -144,6 +144,7 @@ func (n *Node) advanceCommitIndex() {
 		}
 		if stored >= n.quorum() {
 			n.commitIndex = i
+			n.signalApply()
 			n.logger.Debug("advanced commit index", "index", i, "term", term)
 			return
 		}
@@ -202,6 +203,7 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 	// as our own log actually reaches.
 	if args.LeaderCommit > n.commitIndex {
 		n.commitIndex = min(args.LeaderCommit, n.rlog.lastIndex())
+		n.signalApply()
 	}
 
 	reply.Success = true

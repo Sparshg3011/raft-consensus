@@ -8,8 +8,9 @@ func (n *Node) Start() {
 	n.resetElectionTimer()
 	n.mu.Unlock()
 
-	n.wg.Add(1)
+	n.wg.Add(2)
 	go n.run()
+	go n.applyLoop()
 }
 
 // Stop shuts the node down and waits for its goroutines to finish. It is safe

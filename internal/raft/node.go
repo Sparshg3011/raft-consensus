@@ -20,6 +20,7 @@ type Node struct {
 	logger    *slog.Logger
 	storage   Storage
 	transport Transport
+	sm        StateMachine
 
 	mu   sync.Mutex
 	role Role
@@ -42,6 +43,8 @@ type Node struct {
 	heartbeatDue     time.Time
 	rng              *rand.Rand
 
+	applyNotify chan struct{}
+
 	stopOnce sync.Once
 	stopped  chan struct{}
 	wg       sync.WaitGroup
@@ -56,6 +59,9 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	if cfg.StateMachine == nil {
+		cfg.StateMachine = discardStateMachine{}
+	}
 	seed := cfg.Seed
 	if seed == 0 {
 		seed = time.Now().UnixNano()
@@ -66,14 +72,16 @@ func New(cfg Config) (*Node, error) {
 		peers:      append([]NodeID(nil), cfg.Peers...),
 		cfg:        cfg,
 		logger:     cfg.Logger.With("node", cfg.ID),
-		storage:    cfg.Storage,
-		transport:  cfg.Transport,
-		role:       Follower,
-		rlog:       newLog(),
-		nextIndex:  make(map[NodeID]Index),
-		matchIndex: make(map[NodeID]Index),
-		rng:        rand.New(rand.NewSource(seed)),
-		stopped:    make(chan struct{}),
+		storage:     cfg.Storage,
+		transport:   cfg.Transport,
+		sm:          cfg.StateMachine,
+		role:        Follower,
+		rlog:        newLog(),
+		nextIndex:   make(map[NodeID]Index),
+		matchIndex:  make(map[NodeID]Index),
+		rng:         rand.New(rand.NewSource(seed)),
+		applyNotify: make(chan struct{}, 1),
+		stopped:     make(chan struct{}),
 	}
 
 	hard, entries, err := n.storage.Load()

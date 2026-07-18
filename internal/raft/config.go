@@ -26,6 +26,10 @@ type Config struct {
 	Transport Transport
 	Logger    *slog.Logger
 
+	// StateMachine receives committed commands. Leaving it nil runs consensus
+	// with nothing attached, which is only useful in tests.
+	StateMachine StateMachine
+
 	// Seed makes the randomized election timeouts reproducible. Zero means
 	// "derive one", which is what you want outside of tests.
 	Seed int64
