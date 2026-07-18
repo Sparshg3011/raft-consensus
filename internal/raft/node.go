@@ -121,13 +121,36 @@ func (n *Node) Status() Status {
 	}
 }
 
-// persist writes the hard state. Callers must hold mu.
+// The three persist helpers below all treat a storage error as fatal.
+//
+// That is deliberate. Raft's safety argument rests on a node never forgetting
+// something it has already acted on — if we tell a leader an entry is stored
+// and then lose it, a committed write can vanish. Crashing is the honest
+// response: the node restarts, replays what did make it to disk, and catches up
+// from the leader. Carrying on would quietly break the guarantee.
+//
+// Callers must hold mu.
+
 func (n *Node) persist() {
 	hs := HardState{Term: n.currentTerm, VotedFor: n.votedFor}
 	if err := n.storage.SaveHardState(hs); err != nil {
-		// There is no safe way to continue: acting on state we failed to record
-		// is exactly what breaks Raft's guarantees.
-		n.logger.Error("could not persist hard state", "err", err)
-		panic("raft: storage failure: " + err.Error())
+		n.fatal("could not persist hard state", err)
 	}
+}
+
+func (n *Node) persistEntries(entries []Entry) {
+	if err := n.storage.AppendEntries(entries); err != nil {
+		n.fatal("could not persist log entries", err)
+	}
+}
+
+func (n *Node) persistTruncate(i Index) {
+	if err := n.storage.TruncateFrom(i); err != nil {
+		n.fatal("could not truncate log", err)
+	}
+}
+
+func (n *Node) fatal(msg string, err error) {
+	n.logger.Error(msg, "err", err)
+	panic("raft: " + msg + ": " + err.Error())
 }
