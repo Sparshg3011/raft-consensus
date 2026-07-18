@@ -1,0 +1,61 @@
+package raft
+
+import "time"
+
+// Start launches the node's background loop. It returns immediately.
+func (n *Node) Start() {
+	n.mu.Lock()
+	n.resetElectionTimer()
+	n.mu.Unlock()
+
+	n.wg.Add(1)
+	go n.run()
+}
+
+// Stop shuts the node down and waits for its goroutines to finish. It is safe
+// to call more than once.
+func (n *Node) Stop() {
+	n.stopOnce.Do(func() { close(n.stopped) })
+	n.wg.Wait()
+}
+
+// tickInterval is how often the node wakes up to look at its clocks. It has to
+// be a good bit finer than the heartbeat, otherwise timers fire late and
+// followers start elections against a healthy leader.
+func (n *Node) tickInterval() time.Duration {
+	d := n.cfg.HeartbeatInterval / 4
+	if d < time.Millisecond {
+		d = time.Millisecond
+	}
+	return d
+}
+
+func (n *Node) run() {
+	defer n.wg.Done()
+
+	ticker := time.NewTicker(n.tickInterval())
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-n.stopped:
+			return
+		case <-ticker.C:
+			n.tick()
+		}
+	}
+}
+
+// tick is one pass of the state machine's clock.
+func (n *Node) tick() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.role == Leader {
+		return
+	}
+	// No word from a leader in a while, so assume there isn't one and run.
+	if time.Now().After(n.electionDeadline) {
+		n.campaign()
+	}
+}
