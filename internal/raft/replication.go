@@ -82,6 +82,7 @@ func (n *Node) handleAppendReply(peer NodeID, args *AppendEntriesArgs, reply *Ap
 		if match > n.matchIndex[peer] {
 			n.matchIndex[peer] = match
 			n.nextIndex[peer] = match + 1
+			n.advanceCommitIndex()
 		}
 		return
 	}
@@ -110,6 +111,43 @@ func (n *Node) backoffIndex(reply *AppendEntriesReply) Index {
 	}
 	// We never held that term at all, so skip the follower's entire run of it.
 	return reply.ConflictIndex
+}
+
+// advanceCommitIndex moves the commit point up to the highest index that a
+// majority of the cluster has stored.
+//
+// The catch — Figure 8 in the paper — is that "a majority has it" is not
+// enough on its own. An entry left over from an earlier term can sit on most
+// nodes and still be overwritten by a future leader, so committing it would be
+// wrong. A leader may only commit entries from its *own* term directly;
+// everything before them is then committed along with them by the Log Matching
+// Property.
+//
+// Caller must hold mu.
+func (n *Node) advanceCommitIndex() {
+	for i := n.rlog.lastIndex(); i > n.commitIndex; i-- {
+		term, ok := n.rlog.term(i)
+		if !ok {
+			break
+		}
+		if term != n.currentTerm {
+			// Terms only get older as we walk back, so nothing below here is
+			// safe to commit directly either.
+			break
+		}
+
+		stored := 1 // the leader itself
+		for _, peer := range n.peers {
+			if n.matchIndex[peer] >= i {
+				stored++
+			}
+		}
+		if stored >= n.quorum() {
+			n.commitIndex = i
+			n.logger.Debug("advanced commit index", "index", i, "term", term)
+			return
+		}
+	}
 }
 
 // lastIndexOfTerm finds our final entry in a given term.
