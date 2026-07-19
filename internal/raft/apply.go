@@ -46,12 +46,15 @@ func (n *Node) applyCommitted() {
 
 		// Applied outside the lock: a slow state machine must not stall
 		// heartbeats or elections.
+		var result any
 		if entry.Command != nil {
-			n.sm.Apply(entry.Command)
+			result = n.sm.Apply(entry.Command)
 		}
 
 		n.mu.Lock()
 		n.lastApplied = next
 		n.mu.Unlock()
+
+		n.resolveProposal(next, entry.Term, result)
 	}
 }

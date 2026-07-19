@@ -45,6 +45,9 @@ type Node struct {
 
 	applyNotify chan struct{}
 
+	// pending maps a log index to the client blocked on it, leader-side only.
+	pending map[Index]*proposal
+
 	stopOnce sync.Once
 	stopped  chan struct{}
 	wg       sync.WaitGroup
@@ -81,6 +84,7 @@ func New(cfg Config) (*Node, error) {
 		matchIndex:  make(map[NodeID]Index),
 		rng:         rand.New(rand.NewSource(seed)),
 		applyNotify: make(chan struct{}, 1),
+		pending:     make(map[Index]*proposal),
 		stopped:     make(chan struct{}),
 	}
 

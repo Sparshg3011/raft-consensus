@@ -25,6 +25,9 @@ func (n *Node) becomeFollower(term Term, leader NodeID) {
 	if n.role != Follower {
 		n.logger.Info("stepping down", "was", n.role, "term", term)
 		n.role = Follower
+		// Anything we accepted but never committed is now in doubt. Tell those
+		// clients instead of leaving them to time out.
+		n.failPending(ErrLostLeadership)
 	}
 	n.leaderID = leader
 	if stale {
