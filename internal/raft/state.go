@@ -63,6 +63,20 @@ func (n *Node) becomeLeader() {
 	}
 	n.logger.Info("elected leader", "term", n.currentTerm, "last_index", n.rlog.lastIndex())
 
+	// Append a no-op (an entry with no command) as the first act of the term.
+	//
+	// A leader may only commit entries from its own term, so entries inherited
+	// from the previous leader stay stuck in limbo until something of ours
+	// commits. Without this they would sit uncommitted — and therefore unread —
+	// until the next client write happened along. The no-op forces the issue
+	// immediately, and the apply loop skips it since it carries no command.
+	noop := Entry{Term: n.currentTerm, Index: next}
+	n.rlog.append(noop)
+	n.persistEntries([]Entry{noop})
+
+	// With no peers we are already a majority, so this commits right away.
+	n.advanceCommitIndex()
+
 	// Announce immediately rather than waiting for the next tick, so followers
 	// stop their election timers as soon as possible.
 	n.heartbeatDue = time.Now().Add(n.cfg.HeartbeatInterval)
