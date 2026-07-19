@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
 )
 
@@ -23,6 +24,26 @@ func (offlineTransport) RequestVote(context.Context, NodeID, *RequestVoteArgs) (
 
 func (offlineTransport) AppendEntries(context.Context, NodeID, *AppendEntriesArgs) (*AppendEntriesReply, error) {
 	return nil, errors.New("unreachable")
+}
+
+// recorder is a state machine that just remembers what it was handed, so tests
+// can check that every node applied the same commands in the same order.
+type recorder struct {
+	mu      sync.Mutex
+	applied []string
+}
+
+func (r *recorder) Apply(cmd []byte) any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.applied = append(r.applied, string(cmd))
+	return len(r.applied)
+}
+
+func (r *recorder) commands() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.applied...)
 }
 
 // newTestNode builds a node that is not started, for testing handlers directly.

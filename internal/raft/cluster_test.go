@@ -1,7 +1,9 @@
 package raft
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -18,21 +20,23 @@ const (
 type cluster struct {
 	t      *testing.T
 	net    *network
-	ids    []NodeID
-	nodes  map[NodeID]*Node
-	stores map[NodeID]*MemoryStorage
-	seeds  map[NodeID]int64
+	ids      []NodeID
+	nodes    map[NodeID]*Node
+	stores   map[NodeID]*MemoryStorage
+	machines map[NodeID]*recorder
+	seeds    map[NodeID]int64
 }
 
 func newCluster(t *testing.T, size int) *cluster {
 	t.Helper()
 
 	c := &cluster{
-		t:      t,
-		net:    newNetwork(),
-		nodes:  make(map[NodeID]*Node, size),
-		stores: make(map[NodeID]*MemoryStorage, size),
-		seeds:  make(map[NodeID]int64, size),
+		t:        t,
+		net:      newNetwork(),
+		nodes:    make(map[NodeID]*Node, size),
+		stores:   make(map[NodeID]*MemoryStorage, size),
+		machines: make(map[NodeID]*recorder, size),
+		seeds:    make(map[NodeID]int64, size),
 	}
 	for i := 0; i < size; i++ {
 		id := NodeID(fmt.Sprintf("n%d", i+1))
@@ -52,14 +56,21 @@ func newCluster(t *testing.T, size int) *cluster {
 
 // spawn builds a node against its existing storage. Calling it a second time
 // for the same ID is a restart: the new node inherits the old one's disk.
+//
+// The state machine, on the other hand, starts empty. That is what a real
+// restart looks like when there is no snapshot yet — the node rebuilds its
+// state by replaying the log it kept.
 func (c *cluster) spawn(id NodeID) {
 	c.t.Helper()
+
+	c.machines[id] = &recorder{}
 
 	cfg := DefaultConfig(id, c.peersOf(id))
 	cfg.HeartbeatInterval = testHeartbeat
 	cfg.ElectionTimeout = testElection
 	cfg.Storage = c.stores[id]
 	cfg.Transport = c.net.transportFor(id)
+	cfg.StateMachine = c.machines[id]
 	cfg.Logger = discardLogger()
 	cfg.Seed = c.seeds[id]
 
@@ -158,6 +169,34 @@ func (c *cluster) waitFor(what string, cond func() bool) {
 	}
 	c.t.Fatalf("timed out after %v waiting for %s", testPatience, what)
 }
+
+// propose submits a command with a deadline, so a test never hangs on a node
+// that has quietly stopped making progress.
+func (c *cluster) propose(n *Node, cmd string) (any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return n.Propose(ctx, []byte(cmd))
+}
+
+// waitApplied blocks until every named node has applied exactly want, in order.
+func (c *cluster) waitApplied(want []string, ids ...NodeID) {
+	c.t.Helper()
+
+	if len(ids) == 0 {
+		ids = c.ids
+	}
+	c.waitFor(fmt.Sprintf("%v to apply %d commands", ids, len(want)), func() bool {
+		for _, id := range ids {
+			if !slices.Equal(c.machines[id].commands(), want) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// appliedOn is what one node's state machine has seen so far.
+func (c *cluster) appliedOn(id NodeID) []string { return c.machines[id].commands() }
 
 // others returns every node ID except the ones named.
 func (c *cluster) others(except ...NodeID) []NodeID {
