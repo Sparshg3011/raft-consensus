@@ -18,8 +18,8 @@ const (
 
 // cluster is a set of Raft nodes wired together over the in-memory network.
 type cluster struct {
-	t      *testing.T
-	net    *network
+	t        *testing.T
+	net      *network
 	ids      []NodeID
 	nodes    map[NodeID]*Node
 	stores   map[NodeID]*MemoryStorage

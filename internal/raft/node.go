@@ -71,10 +71,10 @@ func New(cfg Config) (*Node, error) {
 	}
 
 	n := &Node{
-		id:         cfg.ID,
-		peers:      append([]NodeID(nil), cfg.Peers...),
-		cfg:        cfg,
-		logger:     cfg.Logger.With("node", cfg.ID),
+		id:          cfg.ID,
+		peers:       append([]NodeID(nil), cfg.Peers...),
+		cfg:         cfg,
+		logger:      cfg.Logger.With("node", cfg.ID),
 		storage:     cfg.Storage,
 		transport:   cfg.Transport,
 		sm:          cfg.StateMachine,
