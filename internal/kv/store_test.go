@@ -84,6 +84,51 @@ func TestCompareAndSwap(t *testing.T) {
 	}
 }
 
+func TestSnapshotRoundTrip(t *testing.T) {
+	s := New()
+	apply(t, s, Command{Op: OpPut, Key: "a", Value: "1"})
+	apply(t, s, Command{Op: OpPut, Key: "b", Value: "2"})
+
+	blob, err := s.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	// A snapshot must be enough to rebuild the state from nothing.
+	fresh := New()
+	if err := fresh.Restore(blob); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got := apply(t, fresh, Command{Op: OpGet, Key: "b"}); got.Value != "2" {
+		t.Errorf("restored b = %q, want 2", got.Value)
+	}
+	if fresh.Len() != 2 {
+		t.Errorf("restored store holds %d keys, want 2", fresh.Len())
+	}
+}
+
+func TestRestoreReplacesEverything(t *testing.T) {
+	s := New()
+	apply(t, s, Command{Op: OpPut, Key: "stale", Value: "old"})
+
+	other := New()
+	apply(t, other, Command{Op: OpPut, Key: "fresh", Value: "new"})
+	blob, err := other.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	if err := s.Restore(blob); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if _, ok := s.Get("stale"); ok {
+		t.Error("restore should have dropped the pre-existing key")
+	}
+	if v, ok := s.Get("fresh"); !ok || v != "new" {
+		t.Error("restore should have installed the snapshot's key")
+	}
+}
+
 func TestBadCommandsDoNotPanic(t *testing.T) {
 	s := New()
 
@@ -112,7 +157,7 @@ func TestApplyIsDeterministic(t *testing.T) {
 		apply(t, second, c)
 	}
 
-	a, b := first.Snapshot(), second.Snapshot()
+	a, b := first.All(), second.All()
 	if len(a) != len(b) {
 		t.Fatalf("replicas hold %d and %d keys", len(a), len(b))
 	}

@@ -1,6 +1,10 @@
 package kv
 
-import "sync"
+import (
+	"encoding/json"
+	"fmt"
+	"sync"
+)
 
 // Store is the replicated map.
 //
@@ -78,10 +82,37 @@ func (s *Store) Len() int {
 	return len(s.data)
 }
 
-// Snapshot returns a copy of the whole map, for dashboards and tests.
-func (s *Store) Snapshot() map[string]string {
+// All returns a copy of the whole map, for dashboards and tests.
+func (s *Store) All() map[string]string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.copyLocked()
+}
+
+// Snapshot serializes the store so Raft can discard the log entries that built
+// it. Raft calls this from the apply goroutine, so no command can be half
+// applied while we are reading.
+func (s *Store) Snapshot() ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return json.Marshal(s.data)
+}
+
+// Restore replaces the entire store with a snapshot's contents. A node that has
+// fallen too far behind gets this instead of a replay of the log.
+func (s *Store) Restore(data []byte) error {
+	restored := make(map[string]string)
+	if err := json.Unmarshal(data, &restored); err != nil {
+		return fmt.Errorf("kv: restore snapshot: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data = restored
+	return nil
+}
+
+func (s *Store) copyLocked() map[string]string {
 	out := make(map[string]string, len(s.data))
 	for k, v := range s.data {
 		out[k] = v
