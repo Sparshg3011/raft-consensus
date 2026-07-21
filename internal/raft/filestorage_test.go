@@ -170,6 +170,15 @@ func TestPartialRecordAtTheEndIsDropped(t *testing.T) {
 	if string(got[1].Command) != "also good" {
 		t.Errorf("entry 2 = %q, want 'also good'", got[1].Command)
 	}
+
+	// Recovery should have cut the junk off the file, not just skipped it.
+	info, err := os.Stat(filepath.Join(dir, logFileName))
+	if err != nil {
+		t.Fatalf("stat log: %v", err)
+	}
+	if info.Size() != fs.size {
+		t.Errorf("log file is %d bytes but only %d were recovered", info.Size(), fs.size)
+	}
 }
 
 // A record whose bytes were mangled must not be handed back as if it were fine.

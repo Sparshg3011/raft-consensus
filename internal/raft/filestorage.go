@@ -86,15 +86,10 @@ func (f *FileStorage) replayLog() error {
 
 	for {
 		entry, n, err := readRecord(file, f.size)
-		if err == io.EOF {
-			break
-		}
 		if err != nil {
-			// A torn or corrupt tail: everything before it is still good, so
-			// cut the file back to the last complete record and carry on.
-			if truncErr := file.Truncate(f.size); truncErr != nil {
-				return fmt.Errorf("raft: truncate torn log: %w", truncErr)
-			}
+			// Either a clean end of file or a tail that was being written when
+			// the machine died. Both mean the same thing: the last complete
+			// record is at f.size, and nothing past it can be trusted.
 			break
 		}
 		f.entries = append(f.entries, entry)
@@ -102,6 +97,12 @@ func (f *FileStorage) replayLog() error {
 		f.size += n
 	}
 
+	// Cut off whatever is past the last good record, so the file on disk always
+	// matches what we just replayed. Leaving the junk there would let a later
+	// reader stumble over it.
+	if err := file.Truncate(f.size); err != nil {
+		return fmt.Errorf("raft: truncate torn log: %w", err)
+	}
 	if _, err := file.Seek(f.size, io.SeekStart); err != nil {
 		return fmt.Errorf("raft: seek log: %w", err)
 	}
