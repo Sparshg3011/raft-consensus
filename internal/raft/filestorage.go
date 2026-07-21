@@ -30,6 +30,7 @@ type FileStorage struct {
 	file *os.File
 
 	hard    HardState
+	snap    *Snapshot
 	entries []Entry
 	offsets []int64 // offsets[k] is where entries[k]'s record starts
 	size    int64
@@ -40,6 +41,7 @@ const (
 	maxRecordSize    = 64 << 20 // sanity bound so a corrupt length can't allocate the heap away
 	stateFileName    = "state.json"
 	logFileName      = "log.bin"
+	snapshotFileName = "snapshot.json"
 )
 
 // OpenFileStorage opens (or creates) a storage directory and replays whatever
@@ -53,14 +55,27 @@ func OpenFileStorage(dir string) (*FileStorage, error) {
 	if err := fs.loadHardState(); err != nil {
 		return nil, err
 	}
+	if err := fs.loadSnapshot(); err != nil {
+		return nil, err
+	}
 	if err := fs.replayLog(); err != nil {
 		return nil, err
+	}
+
+	// A snapshot is written before the log is compacted, so a crash in between
+	// leaves entries the snapshot already covers. Compacting again on startup
+	// cleans that up and is harmless when there is nothing to do.
+	if fs.snap != nil {
+		if err := fs.compactLog(fs.snap.LastIndex); err != nil {
+			return nil, err
+		}
 	}
 	return fs, nil
 }
 
-func (f *FileStorage) statePath() string { return filepath.Join(f.dir, stateFileName) }
-func (f *FileStorage) logPath() string   { return filepath.Join(f.dir, logFileName) }
+func (f *FileStorage) statePath() string    { return filepath.Join(f.dir, stateFileName) }
+func (f *FileStorage) logPath() string      { return filepath.Join(f.dir, logFileName) }
+func (f *FileStorage) snapshotPath() string { return filepath.Join(f.dir, snapshotFileName) }
 
 func (f *FileStorage) loadHardState() error {
 	raw, err := os.ReadFile(f.statePath())
@@ -176,6 +191,115 @@ func (f *FileStorage) Load() (HardState, []Entry, error) {
 	entries := make([]Entry, len(f.entries))
 	copy(entries, f.entries)
 	return f.hard, entries, nil
+}
+
+func (f *FileStorage) loadSnapshot() error {
+	raw, err := os.ReadFile(f.snapshotPath())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("raft: read snapshot: %w", err)
+	}
+
+	var snap Snapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return fmt.Errorf("raft: parse snapshot: %w", err)
+	}
+	f.snap = &snap
+	return nil
+}
+
+func (f *FileStorage) SaveSnapshot(snap Snapshot) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	// The snapshot has to be on disk before the log entries behind it go away.
+	// Do it the other way round and a crash in between loses both copies.
+	if err := writeFileAtomic(f.snapshotPath(), raw); err != nil {
+		return fmt.Errorf("raft: write snapshot: %w", err)
+	}
+	f.snap = &snap
+
+	return f.compactLog(snap.LastIndex)
+}
+
+func (f *FileStorage) LoadSnapshot() (*Snapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.snap == nil {
+		return nil, nil
+	}
+	copied := *f.snap
+	copied.Data = append([]byte(nil), f.snap.Data...)
+	return &copied, nil
+}
+
+// compactLog rewrites the log file with only the entries after upto. It goes
+// through a temp file and a rename, so a crash mid-rewrite leaves the old
+// complete log rather than a half-written one.
+//
+// Caller must hold mu (or be in the constructor, before anything is shared).
+func (f *FileStorage) compactLog(upto Index) error {
+	keep := 0
+	for keep < len(f.entries) && f.entries[keep].Index <= upto {
+		keep++
+	}
+	if keep == 0 {
+		return nil // nothing to drop
+	}
+
+	remaining := f.entries[keep:]
+
+	tmpPath := f.logPath() + ".tmp"
+	tmp, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("raft: open compacted log: %w", err)
+	}
+
+	offsets := make([]int64, 0, len(remaining))
+	var size int64
+	for _, e := range remaining {
+		n, err := writeRecord(tmp, e)
+		if err != nil {
+			tmp.Close()
+			return fmt.Errorf("raft: write compacted log: %w", err)
+		}
+		offsets = append(offsets, size)
+		size += n
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("raft: sync compacted log: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, f.logPath()); err != nil {
+		return fmt.Errorf("raft: swap in compacted log: %w", err)
+	}
+
+	if f.file != nil {
+		f.file.Close()
+	}
+	file, err := os.OpenFile(f.logPath(), os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("raft: reopen compacted log: %w", err)
+	}
+	if _, err := file.Seek(size, io.SeekStart); err != nil {
+		file.Close()
+		return fmt.Errorf("raft: seek compacted log: %w", err)
+	}
+
+	f.file = file
+	f.entries = append([]Entry(nil), remaining...)
+	f.offsets = offsets
+	f.size = size
+	return nil
 }
 
 func (f *FileStorage) Close() error {
