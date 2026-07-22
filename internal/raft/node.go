@@ -147,19 +147,24 @@ type Status struct {
 	CommitIndex Index
 	LastApplied Index
 	LastIndex   Index
+
+	// SnapshotIndex is the last index a snapshot covers, so anything at or
+	// below it is no longer in the log.
+	SnapshotIndex Index
 }
 
 func (n *Node) Status() Status {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return Status{
-		ID:          n.id,
-		Role:        n.role,
-		Term:        n.currentTerm,
-		Leader:      n.leaderID,
-		CommitIndex: n.commitIndex,
-		LastApplied: n.lastApplied,
-		LastIndex:   n.rlog.lastIndex(),
+		ID:            n.id,
+		Role:          n.role,
+		Term:          n.currentTerm,
+		Leader:        n.leaderID,
+		CommitIndex:   n.commitIndex,
+		LastApplied:   n.lastApplied,
+		LastIndex:     n.rlog.lastIndex(),
+		SnapshotIndex: n.rlog.snapshotIndex(),
 	}
 }
 

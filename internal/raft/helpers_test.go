@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -48,6 +49,26 @@ func (r *recorder) commands() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.applied...)
+}
+
+// The recorder is a Snapshotter too, so the same harness can exercise log
+// compaction and snapshot installs.
+
+func (r *recorder) Snapshot() ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return json.Marshal(r.applied)
+}
+
+func (r *recorder) Restore(data []byte) error {
+	var applied []string
+	if err := json.Unmarshal(data, &applied); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.applied = applied
+	return nil
 }
 
 // newTestNode builds a node that is not started, for testing handlers directly.

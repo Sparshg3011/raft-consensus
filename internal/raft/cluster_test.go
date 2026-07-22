@@ -25,6 +25,9 @@ type cluster struct {
 	stores   map[NodeID]*MemoryStorage
 	machines map[NodeID]*recorder
 	seeds    map[NodeID]int64
+
+	// snapshotThreshold is passed to every node; zero leaves snapshotting off.
+	snapshotThreshold int
 }
 
 func newCluster(t *testing.T, size int) *cluster {
@@ -54,6 +57,34 @@ func newCluster(t *testing.T, size int) *cluster {
 	return c
 }
 
+// newSnapshottingCluster is a cluster that compacts its log every threshold
+// entries, so snapshot behaviour actually gets exercised.
+func newSnapshottingCluster(t *testing.T, size, threshold int) *cluster {
+	t.Helper()
+
+	c := &cluster{
+		t:                 t,
+		net:               newNetwork(),
+		nodes:             make(map[NodeID]*Node, size),
+		stores:            make(map[NodeID]*MemoryStorage, size),
+		machines:          make(map[NodeID]*recorder, size),
+		seeds:             make(map[NodeID]int64, size),
+		snapshotThreshold: threshold,
+	}
+	for i := 0; i < size; i++ {
+		id := NodeID(fmt.Sprintf("n%d", i+1))
+		c.ids = append(c.ids, id)
+		c.stores[id] = NewMemoryStorage()
+		c.seeds[id] = int64(i + 1)
+	}
+	for _, id := range c.ids {
+		c.spawn(id)
+	}
+
+	t.Cleanup(c.stop)
+	return c
+}
+
 // spawn builds a node against its existing storage. Calling it a second time
 // for the same ID is a restart: the new node inherits the old one's disk.
 //
@@ -71,6 +102,7 @@ func (c *cluster) spawn(id NodeID) {
 	cfg.Storage = c.stores[id]
 	cfg.Transport = c.net.transportFor(id)
 	cfg.StateMachine = c.machines[id]
+	cfg.SnapshotThreshold = c.snapshotThreshold
 	cfg.Logger = discardLogger()
 	cfg.Seed = c.seeds[id]
 
