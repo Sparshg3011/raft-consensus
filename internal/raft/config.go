@@ -30,6 +30,12 @@ type Config struct {
 	// with nothing attached, which is only useful in tests.
 	StateMachine StateMachine
 
+	// SnapshotThreshold is how many entries may pile up past the last snapshot
+	// before a new one is taken. Zero disables snapshotting, and the log then
+	// grows without bound. It only has an effect if the state machine
+	// implements Snapshotter.
+	SnapshotThreshold int
+
 	// Seed makes the randomized election timeouts reproducible. Zero means
 	// "derive one", which is what you want outside of tests.
 	Seed int64

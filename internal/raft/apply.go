@@ -21,6 +21,7 @@ func (n *Node) applyLoop() {
 			return
 		case <-n.applyNotify:
 			n.applyCommitted()
+			n.maybeSnapshot()
 		}
 	}
 }

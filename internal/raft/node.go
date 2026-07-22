@@ -94,6 +94,18 @@ func New(cfg Config) (*Node, error) {
 	}
 	n.currentTerm = hard.Term
 	n.votedFor = hard.VotedFor
+
+	// A snapshot stands in for every entry it covers, so load it first and let
+	// the remaining entries stack on top.
+	snap, err := n.storage.LoadSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	if snap != nil {
+		if err := n.restoreSnapshot(*snap); err != nil {
+			return nil, err
+		}
+	}
 	n.rlog.append(entries...)
 
 	if len(entries) > 0 {
