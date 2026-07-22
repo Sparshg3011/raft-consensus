@@ -47,6 +47,9 @@ type Node struct {
 	nextIndex  map[NodeID]Index
 	matchIndex map[NodeID]Index
 
+	// sendingSnapshot marks peers with a snapshot transfer already in flight.
+	sendingSnapshot map[NodeID]bool
+
 	electionDeadline time.Time
 	heartbeatDue     time.Time
 	rng              *rand.Rand
@@ -79,21 +82,22 @@ func New(cfg Config) (*Node, error) {
 	}
 
 	n := &Node{
-		id:          cfg.ID,
-		peers:       append([]NodeID(nil), cfg.Peers...),
-		cfg:         cfg,
-		logger:      cfg.Logger.With("node", cfg.ID),
-		storage:     cfg.Storage,
-		transport:   cfg.Transport,
-		sm:          cfg.StateMachine,
-		role:        Follower,
-		rlog:        newLog(),
-		nextIndex:   make(map[NodeID]Index),
-		matchIndex:  make(map[NodeID]Index),
-		rng:         rand.New(rand.NewSource(seed)),
-		applyNotify: make(chan struct{}, 1),
-		pending:     make(map[Index]*proposal),
-		stopped:     make(chan struct{}),
+		id:              cfg.ID,
+		peers:           append([]NodeID(nil), cfg.Peers...),
+		cfg:             cfg,
+		logger:          cfg.Logger.With("node", cfg.ID),
+		storage:         cfg.Storage,
+		transport:       cfg.Transport,
+		sm:              cfg.StateMachine,
+		role:            Follower,
+		rlog:            newLog(),
+		nextIndex:       make(map[NodeID]Index),
+		matchIndex:      make(map[NodeID]Index),
+		sendingSnapshot: make(map[NodeID]bool),
+		rng:             rand.New(rand.NewSource(seed)),
+		applyNotify:     make(chan struct{}, 1),
+		pending:         make(map[Index]*proposal),
+		stopped:         make(chan struct{}),
 	}
 
 	hard, entries, err := n.storage.Load()
@@ -110,7 +114,12 @@ func New(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	if snap != nil {
-		if err := n.restoreSnapshot(*snap); err != nil {
+		// Nothing else is running yet, but restoreSnapshot expects smMu held
+		// and it costs nothing to honour that here.
+		n.smMu.Lock()
+		err := n.restoreSnapshot(*snap)
+		n.smMu.Unlock()
+		if err != nil {
 			return nil, err
 		}
 	}

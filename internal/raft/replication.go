@@ -21,15 +21,17 @@ func (n *Node) broadcastAppendEntries() {
 // Caller must hold mu.
 func (n *Node) replicateTo(peer NodeID) {
 	next := n.nextIndex[peer]
-	if next < n.rlog.firstIndex() {
-		next = n.rlog.firstIndex()
+	if next < 1 {
+		next = 1
 	}
 
 	prevIndex := next - 1
 	prevTerm, ok := n.rlog.term(prevIndex)
 	if !ok {
-		// The entry before what this peer needs has already been compacted
-		// away, so there is nothing to send from the log.
+		// The entry this peer needs to check against has been compacted away,
+		// so there is nothing in the log to send. Ship the snapshot that
+		// replaced it instead.
+		n.sendSnapshot(peer)
 		return
 	}
 

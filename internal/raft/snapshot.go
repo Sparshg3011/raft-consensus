@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"context"
 	"errors"
 	"fmt"
 )
@@ -35,6 +36,81 @@ type Snapshotter interface {
 func (n *Node) snapshotter() (Snapshotter, bool) {
 	s, ok := n.sm.(Snapshotter)
 	return s, ok
+}
+
+// sendSnapshot ships the current snapshot to a follower that has fallen off the
+// back of the log.
+//
+// Only one transfer per follower is in flight at a time. Snapshots can take
+// longer than a heartbeat interval, and without the guard every tick would
+// start another copy of the same transfer.
+//
+// Caller must hold mu.
+func (n *Node) sendSnapshot(peer NodeID) {
+	if n.sendingSnapshot[peer] {
+		return
+	}
+	n.sendingSnapshot[peer] = true
+	term := n.currentTerm
+
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		defer func() {
+			n.mu.Lock()
+			delete(n.sendingSnapshot, peer)
+			n.mu.Unlock()
+		}()
+
+		// Read the snapshot outside the lock. It can be large, and nothing else
+		// should stall while it comes off disk.
+		snap, err := n.storage.LoadSnapshot()
+		if err != nil {
+			n.logger.Error("could not read snapshot to send", "peer", peer, "err", err)
+			return
+		}
+		if snap == nil {
+			// Nothing to send. This happens if the log was compacted without a
+			// snapshot behind it, which would be a bug.
+			n.logger.Error("follower needs a snapshot but none exists", "peer", peer)
+			return
+		}
+
+		args := &InstallSnapshotArgs{
+			Term:              term,
+			LeaderID:          n.id,
+			LastIncludedIndex: snap.LastIndex,
+			LastIncludedTerm:  snap.LastTerm,
+			Data:              snap.Data,
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), n.cfg.ElectionTimeout)
+		defer cancel()
+
+		reply, err := n.transport.InstallSnapshot(ctx, peer, args)
+		if err != nil {
+			return // retried on the next heartbeat
+		}
+
+		n.mu.Lock()
+		defer n.mu.Unlock()
+
+		if reply.Term > n.currentTerm {
+			n.becomeFollower(reply.Term, "")
+			return
+		}
+		if n.role != Leader || n.currentTerm != term {
+			return
+		}
+
+		// The follower now holds everything the snapshot covered.
+		if snap.LastIndex > n.matchIndex[peer] {
+			n.matchIndex[peer] = snap.LastIndex
+			n.nextIndex[peer] = snap.LastIndex + 1
+			n.advanceCommitIndex()
+		}
+		n.logger.Info("sent snapshot", "peer", peer, "last_index", snap.LastIndex)
+	}()
 }
 
 // HandleInstallSnapshot takes a snapshot from the leader and adopts it whole.
