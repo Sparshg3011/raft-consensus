@@ -22,6 +22,14 @@ type Node struct {
 	transport Transport
 	sm        StateMachine
 
+	// smMu guards access to the state machine — applying, snapshotting and
+	// restoring. It is separate from mu so a slow state machine never blocks
+	// heartbeats or elections.
+	//
+	// Lock order, whenever both are needed: smMu first, then mu. Never the
+	// other way round.
+	smMu sync.Mutex
+
 	mu   sync.Mutex
 	role Role
 

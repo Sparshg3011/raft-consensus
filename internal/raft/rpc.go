@@ -33,3 +33,22 @@ type AppendEntriesReply struct {
 	ConflictTerm  Term
 	ConflictIndex Index
 }
+
+// InstallSnapshot replaces a follower's state wholesale. A leader falls back to
+// it when the follower needs entries that have already been compacted away, so
+// there is no longer anything in the log to send.
+type InstallSnapshotArgs struct {
+	Term     Term
+	LeaderID NodeID
+
+	// LastIncludedIndex and LastIncludedTerm describe the last entry the
+	// snapshot accounts for. They become the follower's new log floor.
+	LastIncludedIndex Index
+	LastIncludedTerm  Term
+
+	Data []byte
+}
+
+type InstallSnapshotReply struct {
+	Term Term
+}

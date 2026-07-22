@@ -26,6 +26,10 @@ func (offlineTransport) AppendEntries(context.Context, NodeID, *AppendEntriesArg
 	return nil, errors.New("unreachable")
 }
 
+func (offlineTransport) InstallSnapshot(context.Context, NodeID, *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	return nil, errors.New("unreachable")
+}
+
 // recorder is a state machine that just remembers what it was handed, so tests
 // can check that every node applied the same commands in the same order.
 type recorder struct {

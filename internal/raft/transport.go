@@ -8,6 +8,7 @@ import "context"
 type Transport interface {
 	RequestVote(ctx context.Context, to NodeID, args *RequestVoteArgs) (*RequestVoteReply, error)
 	AppendEntries(ctx context.Context, to NodeID, args *AppendEntriesArgs) (*AppendEntriesReply, error)
+	InstallSnapshot(ctx context.Context, to NodeID, args *InstallSnapshotArgs) (*InstallSnapshotReply, error)
 }
 
 // Handler is the receiving side of a Transport. A Node implements it, and the
@@ -15,4 +16,5 @@ type Transport interface {
 type Handler interface {
 	HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply
 	HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
+	HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply
 }

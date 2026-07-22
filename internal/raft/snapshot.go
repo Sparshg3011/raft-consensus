@@ -37,12 +37,70 @@ func (n *Node) snapshotter() (Snapshotter, bool) {
 	return s, ok
 }
 
-// restoreSnapshot loads a snapshot into the state machine and moves the log's
-// floor up to match. Everything the snapshot covers is by definition already
-// committed and applied, so both markers jump straight to its boundary.
+// HandleInstallSnapshot takes a snapshot from the leader and adopts it whole.
 //
-// Not safe to call concurrently with the apply loop; used at startup and when
-// a leader installs a snapshot.
+// This is the fallback for a follower that has fallen so far behind the leader
+// no longer has the entries it needs — they were compacted away. Rather than
+// replaying history that no longer exists, the follower throws its state away
+// and copies the leader's.
+func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply {
+	// Held for the whole call so the apply loop cannot be part-way through a
+	// command while the state underneath it is being replaced.
+	n.smMu.Lock()
+	defer n.smMu.Unlock()
+
+	n.mu.Lock()
+	if args.Term < n.currentTerm {
+		term := n.currentTerm
+		n.mu.Unlock()
+		return &InstallSnapshotReply{Term: term}
+	}
+	n.becomeFollower(args.Term, args.LeaderID)
+	n.resetElectionTimer()
+
+	reply := &InstallSnapshotReply{Term: n.currentTerm}
+	// Already at or past this point, so there is nothing to learn from it.
+	stale := args.LastIncludedIndex <= n.rlog.snapshotIndex()
+	n.mu.Unlock()
+
+	if stale {
+		return reply
+	}
+
+	snap := Snapshot{
+		LastIndex: args.LastIncludedIndex,
+		LastTerm:  args.LastIncludedTerm,
+		Data:      args.Data,
+	}
+
+	// Clear the old log before recording the snapshot, so the two can never
+	// disagree about which entries are still live.
+	if err := n.storage.TruncateFrom(1); err != nil {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		n.fatal("could not clear log for snapshot install", err)
+	}
+	if err := n.storage.SaveSnapshot(snap); err != nil {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		n.fatal("could not save installed snapshot", err)
+	}
+	if err := n.restoreSnapshot(snap); err != nil {
+		n.logger.Error("could not install snapshot", "err", err)
+	}
+	return reply
+}
+
+// restoreSnapshot loads a snapshot into the state machine and resets the log to
+// start at its boundary. Everything the snapshot covers is by definition
+// already committed and applied, so both markers jump straight to it.
+//
+// The whole log goes, including any entries past the snapshot. Keeping a
+// matching tail would save the leader re-sending a few entries, but a node
+// far enough behind to need a snapshot rarely has a useful tail — and throwing
+// it away removes any question of the two disagreeing.
+//
+// Caller must hold smMu and must not hold mu.
 func (n *Node) restoreSnapshot(snap Snapshot) error {
 	sm, ok := n.snapshotter()
 	if !ok {
@@ -52,9 +110,16 @@ func (n *Node) restoreSnapshot(snap Snapshot) error {
 		return fmt.Errorf("raft: restore snapshot: %w", err)
 	}
 
-	n.rlog.compactTo(snap.LastIndex, snap.LastTerm)
-	n.commitIndex = snap.LastIndex
-	n.lastApplied = snap.LastIndex
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.rlog.resetTo(snap.LastIndex, snap.LastTerm)
+	if snap.LastIndex > n.commitIndex {
+		n.commitIndex = snap.LastIndex
+	}
+	if snap.LastIndex > n.lastApplied {
+		n.lastApplied = snap.LastIndex
+	}
 
 	n.logger.Info("restored snapshot", "last_index", snap.LastIndex, "last_term", snap.LastTerm)
 	return nil
@@ -70,6 +135,9 @@ func (n *Node) maybeSnapshot() {
 	if !ok || n.cfg.SnapshotThreshold <= 0 {
 		return
 	}
+
+	n.smMu.Lock()
+	defer n.smMu.Unlock()
 
 	n.mu.Lock()
 	applied := n.lastApplied
@@ -117,4 +185,9 @@ func (l *Log) compactTo(index Index, term Term) {
 	}
 
 	l.entries = append([]Entry{{Index: index, Term: term}}, kept...)
+}
+
+// resetTo throws the log away entirely and restarts it at a snapshot boundary.
+func (l *Log) resetTo(index Index, term Term) {
+	l.entries = []Entry{{Index: index, Term: term}}
 }

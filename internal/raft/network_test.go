@@ -111,3 +111,13 @@ func (l *link) AppendEntries(_ context.Context, to NodeID, args *AppendEntriesAr
 	copied.Entries = append([]Entry(nil), args.Entries...)
 	return target.HandleAppendEntries(&copied), nil
 }
+
+func (l *link) InstallSnapshot(_ context.Context, to NodeID, args *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	target, err := l.net.route(l.from, to)
+	if err != nil {
+		return nil, err
+	}
+	copied := *args
+	copied.Data = append([]byte(nil), args.Data...)
+	return target.HandleInstallSnapshot(&copied), nil
+}

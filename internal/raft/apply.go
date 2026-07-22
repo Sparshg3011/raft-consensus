@@ -30,6 +30,9 @@ func (n *Node) applyLoop() {
 // order. Only this goroutine advances lastApplied, so the sequence can never be
 // interleaved or replayed.
 func (n *Node) applyCommitted() {
+	n.smMu.Lock()
+	defer n.smMu.Unlock()
+
 	for {
 		n.mu.Lock()
 		if n.lastApplied >= n.commitIndex {
