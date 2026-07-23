@@ -78,16 +78,16 @@ func (s *Server) handleKV(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request, key string) {
 	if r.URL.Query().Get("stale") != "" {
 		value, found := s.store.Get(key)
-		writeJSON(w, http.StatusOK, response{Key: key, Value: value, Found: found, Stale: true})
+		writeJSON(w, http.StatusOK, response{Key: key, Value: value, Found: &found, Stale: true})
 		return
 	}
 
 	res, err := s.apply(r.Context(), kv.Command{Op: kv.OpGet, Key: key})
 	if err != nil {
-		s.writeRaftError(w, err)
+		s.writeRaftError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, response{Key: key, Value: res.Value, Found: res.Found})
+	writeJSON(w, http.StatusOK, response{Key: key, Value: res.Value, Found: &res.Found})
 }
 
 func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, key string) {
@@ -112,7 +112,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, key string) {
 
 	res, err := s.apply(r.Context(), cmd)
 	if err != nil {
-		s.writeRaftError(w, err)
+		s.writeRaftError(w, r, err)
 		return
 	}
 
@@ -132,10 +132,10 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, key string) {
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request, key string) {
 	res, err := s.apply(r.Context(), kv.Command{Op: kv.OpDelete, Key: key})
 	if err != nil {
-		s.writeRaftError(w, err)
+		s.writeRaftError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, response{Key: key, Found: res.Found})
+	writeJSON(w, http.StatusOK, response{Key: key, Found: &res.Found})
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -177,13 +177,13 @@ func (s *Server) apply(ctx context.Context, cmd kv.Command) (kv.Result, error) {
 
 // writeRaftError turns a consensus error into an HTTP response a client can act
 // on: where to go instead, or whether it is safe to retry.
-func (s *Server) writeRaftError(w http.ResponseWriter, err error) {
+func (s *Server) writeRaftError(w http.ResponseWriter, r *http.Request, err error) {
 	var notLeader raft.NotLeaderError
 	if errors.As(err, &notLeader) {
 		if addr, ok := s.peers[notLeader.Leader]; ok && addr != "" {
-			// Point the client at the leader. Anything following redirects
-			// just works.
-			w.Header().Set("Location", addr)
+			// Point the client at the same path on the leader, so anything
+			// that follows redirects retries the request it actually made.
+			w.Header().Set("Location", strings.TrimSuffix(addr, "/")+r.URL.RequestURI())
 			writeJSON(w, http.StatusTemporaryRedirect, errorBody{
 				Error: "not the leader", Leader: string(notLeader.Leader),
 			})
@@ -217,9 +217,10 @@ func (s *Server) writeRaftError(w http.ResponseWriter, err error) {
 type response struct {
 	Key   string `json:"key"`
 	Value string `json:"value,omitempty"`
-	Found bool   `json:"found"`
 
-	// Swapped is only set for compare-and-swap requests.
+	// Found and Swapped are pointers so they disappear from responses where
+	// they mean nothing — a plain put has no "found" to report.
+	Found   *bool `json:"found,omitempty"`
 	Swapped *bool `json:"swapped,omitempty"`
 	Stale   bool  `json:"stale,omitempty"`
 }
