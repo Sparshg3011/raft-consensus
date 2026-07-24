@@ -13,8 +13,6 @@ func (n *Node) signalApply() {
 }
 
 func (n *Node) applyLoop() {
-	defer n.wg.Done()
-
 	for {
 		select {
 		case <-n.stopped:

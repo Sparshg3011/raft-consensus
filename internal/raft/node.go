@@ -52,13 +52,20 @@ type Node struct {
 
 	electionDeadline time.Time
 	heartbeatDue     time.Time
-	rng              *rand.Rand
+
+	// lastLeaderContact is when we last heard from a leader we accepted. The
+	// pre-vote check uses it to refuse to unseat a leader that is doing fine.
+	lastLeaderContact time.Time
+	rng               *rand.Rand
 
 	applyNotify chan struct{}
 
 	// pending maps a log index to the client blocked on it, leader-side only.
 	pending map[Index]*proposal
 
+	// stopping is set under mu before Stop waits, so no goroutine can be
+	// launched after the wait begins.
+	stopping bool
 	stopOnce sync.Once
 	stopped  chan struct{}
 	wg       sync.WaitGroup
