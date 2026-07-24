@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raft cluster</title>
+<style>
+  :root {
+    --bg: #10131a;
+    --panel: #171b24;
+    --line: #262c39;
+    --text: #e6e9ef;
+    --dim: #8a93a6;
+    --leader: #4ade80;
+    --follower: #60a5fa;
+    --candidate: #fbbf24;
+    --down: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 2rem 1.5rem;
+    background: var(--bg); color: var(--text);
+    font: 15px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .wrap { max-width: 60rem; margin: 0 auto; }
+  h1 { font-size: 1.1rem; font-weight: 600; margin: 0 0 .25rem; letter-spacing: .01em; }
+  .sub { color: var(--dim); font-size: .85rem; margin-bottom: 1.5rem; }
+  .summary {
+    display: flex; gap: 2rem; flex-wrap: wrap;
+    padding: .9rem 1.1rem; margin-bottom: 1.25rem;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  }
+  .summary div { font-size: .8rem; color: var(--dim); }
+  .summary strong { display: block; font-size: 1.15rem; color: var(--text); font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; }
+  th {
+    text-align: left; font-weight: 500; font-size: .72rem;
+    text-transform: uppercase; letter-spacing: .07em;
+    color: var(--dim); padding: 0 .75rem .5rem; border-bottom: 1px solid var(--line);
+  }
+  td { padding: .7rem .75rem; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  tr:last-child td { border-bottom: none; }
+  .node { font-weight: 600; }
+  .role { display: inline-flex; align-items: center; gap: .45rem; }
+  .dot { width: .55rem; height: .55rem; border-radius: 50%; flex: none; }
+  .leader   .dot { background: var(--leader); box-shadow: 0 0 0 3px rgba(74,222,128,.15); }
+  .follower .dot { background: var(--follower); }
+  .candidate .dot { background: var(--candidate); }
+  .offline  .dot { background: var(--down); }
+  .leader { color: var(--leader); }
+  .candidate { color: var(--candidate); }
+  .offline { color: var(--down); }
+  .offline td { opacity: .55; }
+  .gap { color: var(--candidate); }
+  .note { margin-top: 1.5rem; color: var(--dim); font-size: .78rem; line-height: 1.7; }
+  code { background: var(--panel); padding: .1rem .35rem; border-radius: 4px; border: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Raft cluster</h1>
+  <div class="sub" id="sub">connecting…</div>
+
+  <div class="summary">
+    <div>Leader<strong id="s-leader">—</strong></div>
+    <div>Term<strong id="s-term">—</strong></div>
+    <div>Committed<strong id="s-commit">—</strong></div>
+    <div>Nodes up<strong id="s-up">—</strong></div>
+    <div>Keys<strong id="s-keys">—</strong></div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Node</th><th>Role</th><th>Term</th><th>Commit</th>
+        <th>Applied</th><th>Log end</th><th>Snapshot</th><th>Keys</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <p class="note">
+    Kill the leader with <code>./scripts/cluster.sh kill-leader</code> and watch a new
+    one take over. The term goes up by one, the committed index keeps climbing, and no
+    acknowledged write is lost.<br>
+    A node whose commit index trails the leader is shown in amber — it is catching up.
+  </p>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function render(nodes) {
+  const up = nodes.filter(n => n.up);
+  const leader = up.find(n => n.role === 'leader');
+  const term = Math.max(0, ...up.map(n => n.term));
+  const commit = Math.max(0, ...up.map(n => n.commit_index));
+
+  $('s-leader').textContent = leader ? leader.id : 'none';
+  $('s-term').textContent   = term || '—';
+  $('s-commit').textContent = commit || '0';
+  $('s-up').textContent     = up.length + ' / ' + nodes.length;
+  $('s-keys').textContent   = leader ? leader.keys : (up[0] ? up[0].keys : '—');
+
+  $('rows').innerHTML = nodes.map(n => {
+    if (!n.up) {
+      return `<tr class="offline"><td class="node">${n.id}</td>
+        <td><span class="role"><span class="dot"></span>down</span></td>
+        <td colspan="6">—</td></tr>`;
+    }
+    // Flag any node that has not caught up to the furthest commit point.
+    const behind = n.commit_index < commit ? ' class="gap"' : '';
+    return `<tr class="${n.role}">
+      <td class="node">${n.id}</td>
+      <td><span class="role"><span class="dot"></span>${n.role}</span></td>
+      <td>${n.term}</td>
+      <td${behind}>${n.commit_index}</td>
+      <td>${n.last_applied}</td>
+      <td>${n.last_index}</td>
+      <td>${n.snapshot_index || '—'}</td>
+      <td>${n.keys}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function poll() {
+  try {
+    const res = await fetch('/cluster', { cache: 'no-store' });
+    const data = await res.json();
+    render(data.nodes);
+    $('sub').textContent = 'live · updated ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    $('sub').textContent = 'cannot reach this node';
+  }
+}
+
+poll();
+setInterval(poll, 500);
+</script>
+</body>
+</html>

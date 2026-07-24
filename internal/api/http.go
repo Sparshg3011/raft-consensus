@@ -42,7 +42,9 @@ func New(node *raft.Node, store *kv.Store, peers map[raft.NodeID]string, logger 
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handleDashboard)
 	mux.HandleFunc("/kv/", s.handleKV)
+	mux.HandleFunc("/cluster", s.handleCluster)
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
