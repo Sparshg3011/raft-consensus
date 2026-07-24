@@ -111,7 +111,7 @@ func TestMinorityWritesAreRolledBack(t *testing.T) {
 	majority := c.others(old.ID())
 	minority := []NodeID{old.ID(), majority[0]}
 	majority = majority[1:]
-	c.net.partition(minority, majority)
+	c.net.Partition(minority, majority)
 
 	// The old leader still thinks it is in charge, and will accept the write —
 	// but it can never reach a quorum, so the client gets an error.
@@ -127,7 +127,7 @@ func TestMinorityWritesAreRolledBack(t *testing.T) {
 		}
 	}
 
-	c.net.heal()
+	c.net.Heal()
 
 	// Everyone converges on the majority's history, and the stranded write is
 	// nowhere to be found.

@@ -68,7 +68,7 @@ func TestNewLeaderAfterCrash(t *testing.T) {
 func TestMinorityCannotElectLeader(t *testing.T) {
 	c := newCluster(t, 3)
 	// Cut n1 off before anything starts, so nobody has won an election yet.
-	c.net.partition([]NodeID{"n1"}, []NodeID{"n2", "n3"})
+	c.net.Partition([]NodeID{"n1"}, []NodeID{"n2", "n3"})
 	c.start()
 
 	// The side with a majority still works.
@@ -83,11 +83,11 @@ func TestMinorityCannotElectLeader(t *testing.T) {
 
 func TestPartitionedNodeRejoinsAndCatchesUp(t *testing.T) {
 	c := newCluster(t, 3)
-	c.net.partition([]NodeID{"n1"}, []NodeID{"n2", "n3"})
+	c.net.Partition([]NodeID{"n1"}, []NodeID{"n2", "n3"})
 	c.start()
 
 	leader := c.waitLeader("n2", "n3")
-	c.net.heal()
+	c.net.Heal()
 
 	// Once it can hear the leader again, the isolated node settles down as a
 	// follower on the leader's term.

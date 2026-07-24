@@ -19,7 +19,7 @@ const (
 // cluster is a set of Raft nodes wired together over the in-memory network.
 type cluster struct {
 	t        *testing.T
-	net      *network
+	net      *MemoryNetwork
 	ids      []NodeID
 	nodes    map[NodeID]*Node
 	stores   map[NodeID]*MemoryStorage
@@ -35,7 +35,7 @@ func newCluster(t *testing.T, size int) *cluster {
 
 	c := &cluster{
 		t:        t,
-		net:      newNetwork(),
+		net:      NewMemoryNetwork(),
 		nodes:    make(map[NodeID]*Node, size),
 		stores:   make(map[NodeID]*MemoryStorage, size),
 		machines: make(map[NodeID]*recorder, size),
@@ -64,7 +64,7 @@ func newSnapshottingCluster(t *testing.T, size, threshold int) *cluster {
 
 	c := &cluster{
 		t:                 t,
-		net:               newNetwork(),
+		net:               NewMemoryNetwork(),
 		nodes:             make(map[NodeID]*Node, size),
 		stores:            make(map[NodeID]*MemoryStorage, size),
 		machines:          make(map[NodeID]*recorder, size),
@@ -100,7 +100,7 @@ func (c *cluster) spawn(id NodeID) {
 	cfg.HeartbeatInterval = testHeartbeat
 	cfg.ElectionTimeout = testElection
 	cfg.Storage = c.stores[id]
-	cfg.Transport = c.net.transportFor(id)
+	cfg.Transport = c.net.TransportFor(id)
 	cfg.StateMachine = c.machines[id]
 	cfg.SnapshotThreshold = c.snapshotThreshold
 	cfg.Logger = discardLogger()
@@ -111,7 +111,7 @@ func (c *cluster) spawn(id NodeID) {
 		c.t.Fatalf("New(%s): %v", id, err)
 	}
 	c.nodes[id] = n
-	c.net.add(n)
+	c.net.Add(n.ID(), n)
 }
 
 func (c *cluster) peersOf(id NodeID) []NodeID {
@@ -138,7 +138,7 @@ func (c *cluster) stop() {
 
 // crash takes a node offline and stops it, leaving its storage intact.
 func (c *cluster) crash(id NodeID) {
-	c.net.setOffline(id, true)
+	c.net.SetOffline(id, true)
 	c.nodes[id].Stop()
 }
 
@@ -146,7 +146,7 @@ func (c *cluster) crash(id NodeID) {
 func (c *cluster) restart(id NodeID) {
 	c.spawn(id)
 	c.nodes[id].Start()
-	c.net.setOffline(id, false)
+	c.net.SetOffline(id, false)
 }
 
 // leaderAmong returns the one leader among the given nodes, or nil if there is
