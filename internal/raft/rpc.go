@@ -8,6 +8,11 @@ type RequestVoteArgs struct {
 	CandidateID  NodeID
 	LastLogIndex Index
 	LastLogTerm  Term
+
+	// PreVote marks this as a straw poll rather than a real request. The
+	// responder answers whether it *would* vote, without recording anything or
+	// moving its own term. See Node.preCampaign for why that matters.
+	PreVote bool
 }
 
 type RequestVoteReply struct {

@@ -77,6 +77,7 @@ func (g *GRPC) RequestVote(ctx context.Context, to raft.NodeID, args *raft.Reque
 		CandidateId:  string(args.CandidateID),
 		LastLogIndex: uint64(args.LastLogIndex),
 		LastLogTerm:  uint64(args.LastLogTerm),
+		PreVote:      args.PreVote,
 	})
 	if err != nil {
 		return nil, err
@@ -161,6 +162,7 @@ func (s *Server) RequestVote(_ context.Context, req *raftpb.RequestVoteRequest) 
 		CandidateID:  raft.NodeID(req.CandidateId),
 		LastLogIndex: raft.Index(req.LastLogIndex),
 		LastLogTerm:  raft.Term(req.LastLogTerm),
+		PreVote:      req.PreVote,
 	})
 	return &raftpb.RequestVoteResponse{
 		Term:        uint64(reply.Term),

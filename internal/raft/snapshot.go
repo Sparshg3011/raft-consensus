@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Snapshot is a state machine's entire state as of one point in the log.
@@ -53,9 +54,7 @@ func (n *Node) sendSnapshot(peer NodeID) {
 	n.sendingSnapshot[peer] = true
 	term := n.currentTerm
 
-	n.wg.Add(1)
-	go func() {
-		defer n.wg.Done()
+	n.spawn(func() {
 		defer func() {
 			n.mu.Lock()
 			delete(n.sendingSnapshot, peer)
@@ -110,7 +109,7 @@ func (n *Node) sendSnapshot(peer NodeID) {
 			n.advanceCommitIndex()
 		}
 		n.logger.Info("sent snapshot", "peer", peer, "last_index", snap.LastIndex)
-	}()
+	})
 }
 
 // HandleInstallSnapshot takes a snapshot from the leader and adopts it whole.
@@ -133,6 +132,7 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshot
 	}
 	n.becomeFollower(args.Term, args.LeaderID)
 	n.resetElectionTimer()
+	n.lastLeaderContact = time.Now()
 
 	reply := &InstallSnapshotReply{Term: n.currentTerm}
 	// Already at or past this point, so there is nothing to learn from it.

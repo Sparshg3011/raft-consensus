@@ -36,6 +36,11 @@ type Config struct {
 	// implements Snapshotter.
 	SnapshotThreshold int
 
+	// DisablePreVote turns off the pre-vote round. It exists so a test can
+	// show what the disruption looks like without it; leave it alone in
+	// production, where the default (pre-vote on) is what you want.
+	DisablePreVote bool
+
 	// Seed makes the randomized election timeouts reproducible. Zero means
 	// "derive one", which is what you want outside of tests.
 	Seed int64

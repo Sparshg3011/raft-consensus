@@ -28,6 +28,9 @@ type cluster struct {
 
 	// snapshotThreshold is passed to every node; zero leaves snapshotting off.
 	snapshotThreshold int
+
+	// disablePreVote turns the straw-poll round off for every node.
+	disablePreVote bool
 }
 
 func newCluster(t *testing.T, size int) *cluster {
@@ -103,6 +106,7 @@ func (c *cluster) spawn(id NodeID) {
 	cfg.Transport = c.net.TransportFor(id)
 	cfg.StateMachine = c.machines[id]
 	cfg.SnapshotThreshold = c.snapshotThreshold
+	cfg.DisablePreVote = c.disablePreVote
 	cfg.Logger = discardLogger()
 	cfg.Seed = c.seeds[id]
 

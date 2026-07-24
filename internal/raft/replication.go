@@ -1,6 +1,9 @@
 package raft
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // broadcastAppendEntries pushes the log out to every peer. With no new entries
 // to send this is just a heartbeat, which is what keeps followers from starting
@@ -45,10 +48,7 @@ func (n *Node) replicateTo(peer NodeID) {
 		LeaderCommit: n.commitIndex,
 	}
 
-	n.wg.Add(1)
-	go func() {
-		defer n.wg.Done()
-
+	n.spawn(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), n.cfg.ElectionTimeout)
 		defer cancel()
 
@@ -60,7 +60,7 @@ func (n *Node) replicateTo(peer NodeID) {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		n.handleAppendReply(peer, args, reply)
-	}()
+	})
 }
 
 // handleAppendReply folds one follower's answer back into leader state.
@@ -193,6 +193,7 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 	// candidate gives up and everyone holds off on starting an election.
 	n.becomeFollower(args.Term, args.LeaderID)
 	n.resetElectionTimer()
+	n.lastLeaderContact = time.Now()
 
 	reply := &AppendEntriesReply{Term: n.currentTerm}
 	if !n.checkPrevEntry(args, reply) {

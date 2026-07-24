@@ -31,6 +31,9 @@ message RequestVoteRequest {
   string candidate_id = 2;
   uint64 last_log_index = 3;
   uint64 last_log_term = 4;
+
+  // A straw poll: answer whether you would vote, without recording anything.
+  bool pre_vote = 5;
 }
 
 message RequestVoteResponse {
