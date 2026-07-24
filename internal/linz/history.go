@@ -80,6 +80,10 @@ type Op struct {
 	// another was sent has to come first.
 	Invoked  int64
 	Returned int64
+
+	// seq is the operation's position once a per-key history has been sorted.
+	// The checker uses it to tell carried operations apart; callers never set it.
+	seq int
 }
 
 // History is a set of operations recorded by one or more clients.

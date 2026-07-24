@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 // maxChunk bounds how many operations one search may consider at once. The
-// search is exponential in the worst case, so a history too tangled to split
-// below this is reported rather than run until the heat death of the universe.
+// search is exponential in the worst case, so a history too tangled to break
+// below this is reported rather than run forever.
 const maxChunk = 62
 
 // state is one key's value in the model store.
@@ -64,7 +66,7 @@ func (r result) matches(op Op) bool {
 		return r.found == op.GotFound
 	case CAS:
 		// Only the swap verdict is checked. It already encodes whether the
-		// expected value was present, which is the interesting part.
+		// expected value was present, which is the part worth verifying.
 		return r.swapped == op.Swapped
 	default: // Put always succeeds
 		return true
@@ -81,73 +83,98 @@ func Check(h History) error {
 	return nil
 }
 
+// frame is a point the history could have reached: the value the key holds,
+// plus the operations whose fate is still open.
+type frame struct {
+	state state
+	// carried holds operations with an unknown outcome that have not been
+	// placed yet. They may still take effect at any later point, or never, so
+	// they travel along until the history ends.
+	carried History
+}
+
 // checkKey verifies the operations on a single key.
+//
+// The history is cut into windows at moments when no acknowledged operation is
+// in flight. Everything in one window must be ordered before everything in the
+// next, so each window can be searched on its own — which is what keeps an
+// exponential algorithm usable on a history of thousands of operations.
 func checkKey(ops History) error {
 	sorted := append(History(nil), ops...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Invoked < sorted[j].Invoked })
+	for i := range sorted {
+		sorted[i].seq = i
+	}
 
-	// Chunks are checked in order, each starting from wherever the previous one
-	// could have finished.
-	//
-	// Note the plural: a chunk of concurrent operations can legitimately end in
-	// more than one state, depending on the order chosen inside it. Carrying
-	// only the first one forward would reject perfectly good histories, so every
-	// reachable state is threaded through. In practice the set stays tiny —
-	// there are only so many distinct values in flight at once.
-	states := []state{{}}
+	frames := []frame{{}}
 
-	for _, chunk := range split(sorted) {
-		if len(chunk) > maxChunk {
-			return fmt.Errorf("history is too concurrent to check (%d overlapping operations)", len(chunk))
-		}
+	for _, window := range windows(sorted) {
+		seen := make(map[string]bool)
+		var next []frame
 
-		s := newSearch(chunk)
-		seen := make(map[state]bool)
-		var next []state
-		for _, from := range states {
-			for _, end := range s.endStates(0, from) {
-				if !seen[end] {
-					seen[end] = true
-					next = append(next, end)
+		for _, f := range frames {
+			combined := append(append(History(nil), f.carried...), window...)
+			if len(combined) > maxChunk {
+				return fmt.Errorf("history is too concurrent to check (%d overlapping operations)", len(combined))
+			}
+
+			for _, out := range newSearch(combined).outcomes(f.state) {
+				key := frameKey(out.state, out.carried)
+				if seen[key] {
+					continue
 				}
+				seen[key] = true
+				next = append(next, out)
 			}
 		}
+
 		if len(next) == 0 {
-			return fmt.Errorf("no ordering of %d operations is consistent", len(chunk))
+			return fmt.Errorf("no ordering of %d operations is consistent", len(window))
 		}
-		states = next
+		frames = next
 	}
 	return nil
 }
 
-// split breaks a history at moments when nothing is in flight. Operations
-// either side of such a gap cannot overlap, so they can be checked separately.
+// windows splits a history at moments when no acknowledged operation is in
+// flight.
 //
-// An operation with an unknown outcome never closes: it might have taken effect
-// at any later point, so it keeps the chunk open behind it.
-func split(sorted History) []History {
-	var chunks []History
+// Operations with an unknown outcome deliberately do not hold a window open.
+// They cannot be pinned to one, since they might have taken effect at any later
+// point; instead they are carried forward from window to window and stay
+// available to be placed until the history runs out.
+func windows(sorted History) []History {
+	var out []History
 	var current History
 	var openUntil int64 = math.MinInt64
-	pending := false
 
 	for _, op := range sorted {
-		if !pending && op.Invoked > openUntil && len(current) > 0 {
-			chunks = append(chunks, current)
+		if len(current) > 0 && op.Invoked > openUntil {
+			out = append(out, current)
 			current = nil
 		}
 		current = append(current, op)
 
-		if op.Outcome == Unknown {
-			pending = true
-		} else if op.Returned > openUntil {
+		if op.Outcome != Unknown && op.Returned > openUntil {
 			openUntil = op.Returned
 		}
 	}
 	if len(current) > 0 {
-		chunks = append(chunks, current)
+		out = append(out, current)
 	}
-	return chunks
+	return out
+}
+
+func frameKey(s state, carried History) string {
+	var b strings.Builder
+	b.WriteString(strconv.FormatBool(s.exists))
+	b.WriteByte('|')
+	b.WriteString(s.value)
+	for _, op := range carried {
+		b.WriteByte(',')
+		b.WriteString(strconv.Itoa(op.seq))
+	}
+	return b.String()
 }
 
 type search struct {
@@ -159,10 +186,10 @@ type search struct {
 	// appear in the ordering.
 	required uint64
 
-	// memo caches the states reachable from a given point. A point is fully
-	// described by what has been placed and the state that leaves behind, so
-	// the same suffix is never explored twice.
-	memo map[memoKey][]state
+	// memo caches the frames reachable from a given point. A point is fully
+	// described by what has been placed and the state that left behind, so the
+	// same suffix is never explored twice.
+	memo map[memoKey][]frame
 }
 
 type memoKey struct {
@@ -174,7 +201,7 @@ func newSearch(ops History) *search {
 	s := &search{
 		ops:      ops,
 		deadline: make([]int64, len(ops)),
-		memo:     make(map[memoKey][]state),
+		memo:     make(map[memoKey][]frame),
 	}
 	for i, op := range ops {
 		if op.Outcome == Unknown {
@@ -187,30 +214,34 @@ func newSearch(ops History) *search {
 	return s
 }
 
-// endStates returns every state this chunk could finish in, given what has
-// already been placed and the state that left behind. An empty result means no
-// valid ordering exists at all.
-func (s *search) endStates(done uint64, current state) []state {
+// outcomes returns every frame this window could finish in. An empty result
+// means no valid ordering exists at all.
+func (s *search) outcomes(from state) []frame {
+	return s.step(0, from)
+}
+
+func (s *search) step(done uint64, current state) []frame {
 	key := memoKey{done: done, state: current}
 	if cached, ok := s.memo[key]; ok {
 		return cached
 	}
 
-	var found []state
-	seen := make(map[state]bool)
-	add := func(st state) {
-		if !seen[st] {
-			seen[st] = true
-			found = append(found, st)
+	var found []frame
+	seen := make(map[string]bool)
+	add := func(f frame) {
+		k := frameKey(f.state, f.carried)
+		if !seen[k] {
+			seen[k] = true
+			found = append(found, f)
 		}
 	}
 
 	// Every operation that definitely happened has been placed, so stopping
-	// here is a valid ordering. Unknown ones left over simply never took
-	// effect. We keep searching anyway: placing one of those is *also* valid
-	// and may lead somewhere else.
+	// here is a valid ordering — whatever unknown operations are left simply
+	// have not taken effect yet. The search carries on anyway: placing one of
+	// those is also valid and may lead somewhere else.
 	if done&s.required == s.required {
-		add(current)
+		add(frame{state: current, carried: s.unplaced(done)})
 	}
 
 	// The earliest deadline among the operations still to be placed. Anything
@@ -232,11 +263,24 @@ func (s *search) endStates(done uint64, current state) []state {
 		if !res.matches(op) {
 			continue
 		}
-		for _, st := range s.endStates(done|(1<<i), next) {
-			add(st)
+		for _, f := range s.step(done|(1<<i), next) {
+			add(f)
 		}
 	}
 
 	s.memo[key] = found
 	return found
+}
+
+// unplaced lists the operations not yet in the ordering. By the time this is
+// called every required operation has been placed, so what comes back is
+// exactly the unknown ones still hanging.
+func (s *search) unplaced(done uint64) History {
+	var out History
+	for i, op := range s.ops {
+		if done&(1<<i) == 0 {
+			out = append(out, op)
+		}
+	}
+	return out
 }
