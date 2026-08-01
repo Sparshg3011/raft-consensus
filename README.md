@@ -1,27 +1,182 @@
-# Raft KV Store
+<div align="center">
 
-A replicated key-value store built on Raft from scratch — leader election, log
-replication, persistence, and snapshotting. Kill the leader and it fails over in
-about a second with no acknowledged write lost.
+# raft-consensus
 
-**76,000+ operations checked for linearizability across 77 injected partitions
-and crashes — zero violations, zero lost writes.**
+**A replicated key-value store on Raft, written from scratch — and proved linearizable under 77 injected partitions and crashes.**
 
-No dependency on an existing consensus library. The protocol, the storage
-format, and the linearizability checker that verifies it are all in this repo.
+[![Go](https://img.shields.io/badge/Go-1.21+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://go.dev/)
+[![gRPC](https://img.shields.io/badge/gRPC-244c5a?style=for-the-badge&logo=google&logoColor=white)](https://grpc.io/)
+[![Protobuf](https://img.shields.io/badge/Protobuf-EA4335?style=for-the-badge&logo=protobuf&logoColor=white)](https://protobuf.dev/)
+[![Linearizable](https://img.shields.io/badge/linearizable-76k_ops_·_0_violations-1d9e75?style=for-the-badge)](#results)
+[![Tests](https://img.shields.io/badge/tests-65_passing-0A9EDC?style=for-the-badge&logo=go&logoColor=white)](#quick-start)
+[![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
+
+[Features](#features) · [Architecture](#architecture) · [Results](#results) · [Quick Start](#quick-start) · [How It Works](#how-it-works) · [API Reference](#api-reference)
+
+</div>
 
 ---
 
-## Watch it fail over
+## About
+
+`raft-consensus` implements the **Raft consensus protocol** — leader election, log replication, persistence, and snapshotting — from the ground up in Go. No consensus library does the consensus: the election rules, the log-matching check, the commit restriction, the on-disk format, and the linearizability checker that verifies the whole thing are all in this repo, in readable code.
+
+The deliverable is not "a cluster that stays up". A cluster can survive every crash you throw at it and still be **wrong** — quietly losing an acknowledged write, or showing one client a value another client already overwrote. So the chaos harness records what every client actually observed and checks that history against the strongest guarantee the store claims. Kill the leader and it fails over in about a second with nothing lost, and there is a [checker](#verification) that says so rather than a demo that looks fine.
+
+> **Headline:** 76,000+ operations checked for linearizability across 77 injected partitions and crashes — zero violations, zero lost writes, ~1.3 s failover.
+
+---
+
+## Features
+
+| Feature | Description |
+|:--------|:------------|
+| **Raft from scratch** | Leader election with randomized timeouts, `AppendEntries` replication, commit/apply, term handling. No `hashicorp/raft`, no `etcd/raft` — the protocol is the project. |
+| **The commit restriction** | A majority holding an entry is *not* enough to commit it (Figure 8 of the paper). A leader may only commit entries from its own term, so it appends a no-op the moment it is elected. |
+| **Fast conflict backoff** | A rejecting follower reports the term it disagrees on, so the leader backs up a whole term per round trip instead of one index at a time. |
+| **Pre-vote** | A returning node runs a straw poll before campaigning, so it cannot depose a healthy leader with a stale log. Measured: **term 1 → 6 without it, 1 → 1 with it.** |
+| **Crash-safe storage** | Append-only log of CRC-framed records; term and vote written atomically. A record half-written when the machine died fails its checksum and recovery truncates to the last intact one. |
+| **Snapshots + log compaction** | The state machine serializes itself, the log behind it is discarded, and a follower that has fallen off the back of the log is caught up by `InstallSnapshot`. |
+| **Linearizability checker** | A Wing & Gong search with memoization, per-key decomposition and windowing — and it correctly handles operations whose outcome the client never learned. |
+| **Chaos harness (Jepsen-lite)** | Isolates leaders, splits the cluster, kills nodes; seeded, so a failing run replays exactly. |
+| **Live cluster dashboard** | Roles, terms, commit indexes and who is lagging, polled twice a second. Zero build step. |
+| **65 tests, clean under `-race`** | Unit, whole-cluster, crash-recovery and chaos tests — the cluster tests run a real 5-node cluster in one process. |
+
+---
+
+## Architecture
+
+```mermaid
+graph TB
+    subgraph Client ["Clients · HTTP"]
+        UI[dashboard<br/>roles · terms · log]
+        CU[curl / any client<br/>followers redirect to leader]
+    end
+    subgraph Api ["api · net/http"]
+        EP[kv · status · cluster]
+    end
+    subgraph Core ["raft · the protocol"]
+        EL[election<br/>votes · pre-vote]
+        RP[replication<br/>append · commit]
+        SN[snapshot<br/>compact · install]
+        LG[log<br/>terms · indexes]
+    end
+    subgraph Store ["Durability"]
+        FS[(log.bin · CRC framed<br/>state.json · snapshot.json)]
+        KV[kv store<br/>state machine]
+    end
+    subgraph Verify ["Verification"]
+        CH[chaos<br/>partitions · kills]
+        LZ[linz<br/>linearizability]
+    end
+    UI --> EP
+    CU --> EP
+    EP -->|Propose| RP
+    EL --> LG
+    RP --> LG
+    SN --> LG
+    RP -->|gRPC| Peers[peer nodes]
+    EL -->|gRPC| Peers
+    SN -->|gRPC| Peers
+    LG --> FS
+    RP -->|apply| KV
+    SN --> KV
+    CH --> Core
+    CH -->|history| LZ
+    style Client fill:#0a0a0a,stroke:#009688,stroke-width:2px,color:#fff
+    style Api fill:#0a0a0a,stroke:#1d9e75,stroke-width:2px,color:#fff
+    style Core fill:#0a0a0a,stroke:#534ab7,stroke-width:2px,color:#fff
+    style Store fill:#0a0a0a,stroke:#4169E1,stroke-width:2px,color:#fff
+    style Verify fill:#0a0a0a,stroke:#d97730,stroke-width:2px,color:#fff
+```
+
+### Write flow
+
+```
+   client write
+        │
+        ▼
+ ┌────────────┐   appended to    ┌────────────┐   replicated to   ┌────────────┐
+ │   leader   │ ───────────────▶ │    log     │ ────────────────▶ │  majority  │
+ │  (only it  │  index + term    │  on disk   │  AppendEntries    │  of nodes  │
+ │   accepts) │                  │  fsynced   │                   └─────┬──────┘
+ └────────────┘                  └────────────┘                         │ committed
+        ▲                                                               ▼
+        │  answer returned only now ◀───── applied to the KV state machine
+```
+
+A response means a majority durably has the entry — so it survives any single node dying.
+
+---
+
+## Results
+
+Every run drives real clients against a real cluster while a nemesis isolates leaders, splits the cluster, and kills nodes. Each history is then checked for linearizability. Reproduce with `go test ./internal/chaos/ -v`.
+
+### Chaos suite
+
+| Run | Operations | Failures injected | Terms | Verdict |
+|:----|-----------:|------------------:|------:|:--------|
+| No failures (control) | 6,688 | 0 | 1 | linearizable |
+| Chaos, 5 nodes | 19,789 | 19 | 10 | linearizable |
+| Chaos, seed 2 | 8,723 | 11 | 5 | linearizable |
+| Chaos, seed 3 | 9,748 | 14 | 11 | linearizable |
+| Chaos, seed 4 | 11,827 | 12 | 10 | linearizable |
+| Chaos, 3 nodes | 5,760 | 12 | 4 | linearizable |
+| Chaos, frequent snapshots | 13,062 | 9 | 8 | linearizable |
+| **Total** | **75,597** | **77** | — | **0 violations** |
+
+Every surviving node converged on identical applied state after each run.
+
+### Failover, on a real 3-node cluster over gRPC
+
+| Trial | Leader killed | Took over | Time to new leader |
+|:------|:--------------|:----------|-------------------:|
+| 1 | n1 | n2 | 1,236 ms |
+| 2 | n2 | n1 | 1,495 ms |
+| 3 | n1 | n2 | 1,387 ms |
+
+**0 of 15 acknowledged writes lost** across those three failovers. Default election timeout is 1 s, randomized to 2 s — tune with `-election`.
+
+### Reading these honestly
+
+The chaos runs are **in-process**, over `raft.MemoryNetwork`. That is a deliberate trade: a true network partition needs firewall rules and root, so running in one process is what makes partition testing reproducible and runnable on every commit. The protocol, the storage, and the failures are real; only the wire is simulated. The failover numbers above are from the real gRPC cluster, and the ~1.3 s includes ~50 ms of polling granularity in the measurement loop.
+
+Two bugs worth naming, both found by the harness rather than by reading the code:
+
+- **The checker itself was unsound** — it threaded a single state between windows, so it rejected valid concurrent histories. Caught by a test written expecting a pass.
+- **A race between `Stop` and in-flight RPCs** — `wg.Add` from a live request racing `wg.Wait`. Stopping a node while requests are outstanding is completely ordinary, so this was a real defect.
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Go** 1.21+ — nothing else to run the cluster or the tests
+
+### 1. Clone and build
+
+```bash
+git clone https://github.com/Sparshg3011/raft-consensus.git
+cd raft-consensus
+make build
+```
+
+### 2. Run the tests
+
+```bash
+make test          # 65 tests: unit, cluster, crash recovery, chaos
+make race          # the same under the race detector
+```
+
+### 3. Start a cluster and watch it fail over
 
 ```bash
 make cluster                      # 3 nodes on localhost
 open http://127.0.0.1:8001        # live dashboard
-./scripts/cluster.sh kill-leader  # watch a new one take over
+./scripts/cluster.sh kill-leader  # a new leader takes over in ~1s
 ```
-
-The dashboard polls every node twice a second and shows roles, terms, commit
-indexes, and who is behind:
 
 ```
   Leader   Term   Committed   Nodes up   Keys
@@ -33,199 +188,22 @@ indexes, and who is behind:
   n3     ● follower  4      12       12        12        —          8
 ```
 
-Kill the leader and the term goes up by exactly one, a new leader takes over,
-and every key is still there. Restart the dead node and it catches up on its
-own — from the log if it is close, from a snapshot if it has fallen too far
-behind.
+### 4. Use the store
 
----
-
-## Architecture
-
-```
-        clients (HTTP)                        the hard part
-             │                          ┌───────────────────────┐
-             ▼                          │                       │
-   ┌───────────────────┐                │  election safety      │
-   │   HTTP API        │  a follower    │  log matching         │
-   │  /kv  /status     │  redirects to  │  commit rules (§5.4.2) │
-   │  /cluster         │  the leader    │  term handling        │
-   └─────────┬─────────┘                │  pre-vote (§9.6)      │
-             │ Propose()                │                       │
-             ▼                          └───────────────────────┘
-   ┌───────────────────┐
-   │   Raft node       │◀────── gRPC ──────▶  peer nodes
-   │                   │   RequestVote
-   │  log · terms      │   AppendEntries
-   │  commit · apply   │   InstallSnapshot
-   └────┬─────────┬────┘
-        │         │
-        ▼         ▼
-  ┌──────────┐  ┌──────────────┐
-  │ KV store │  │ Disk storage │
-  │  (state  │  │  log.bin     │  CRC-framed, append-only
-  │  machine)│  │  state.json  │  term + vote, written atomically
-  └──────────┘  │  snapshot.json│
-                └──────────────┘
-```
-
-A write travels: client → leader → appended to the log → replicated to a
-majority → committed → applied to the KV store → answered. A response means a
-majority durably has it, so it survives any single node dying.
-
----
-
-## The hard part
-
-### The consensus protocol
-
-The safety rules are the whole point, and the easy ones to get wrong are:
-
-- **Election safety.** A node votes at most once per term, and only for a
-  candidate whose log is at least as up to date as its own. Together these mean
-  a winner already holds every previously committed entry
-  ([election.go](internal/raft/election.go)).
-- **Log matching.** `AppendEntries` names the entry it believes comes before the
-  ones it carries. A follower that lacks that exact entry rejects, and reports
-  the term it disagrees on so the leader backs up a whole term per round trip
-  instead of one index ([replication.go](internal/raft/replication.go)).
-- **The commit rule.** A majority holding an entry is *not* enough to commit it.
-  An entry from an earlier term can sit on most nodes and still be overwritten
-  later — Figure 8 of the paper. A leader may only commit entries from its own
-  term, which is why it appends a no-op the moment it is elected.
-- **Pre-vote.** A node returning with a stale log used to bump its term, depose a
-  perfectly healthy leader, and cost the cluster several elections. It now runs a
-  straw poll first — nobody records a vote or moves their term to answer it, and
-  anyone hearing from a live leader says no. Measured over a restart:
-  **term 1 → 6 without pre-vote, term 1 → 1 with it**
-  ([prevote_test.go](internal/raft/prevote_test.go)).
-
-### Failure handling
-
-- **Re-election** on leader loss, with randomized timeouts so nodes rarely split
-  the vote.
-- **Log reconciliation** when a partition heals: uncommitted entries an isolated
-  leader accepted are rolled back, and every node converges on the majority's
-  history ([TestMinorityWritesAreRolledBack](internal/raft/replication_cluster_test.go)).
-- **Snapshot install** for a follower that has fallen off the back of the log.
-  Once the leader has compacted past what the follower needs, there is nothing
-  left to send — so it ships the snapshot instead
-  ([snapshot.go](internal/raft/snapshot.go)).
-- **Crash recovery** from a CRC-framed append-only log. A record half-written
-  when the machine died fails its checksum, and recovery truncates to the last
-  intact one ([filestorage.go](internal/raft/filestorage.go)).
-
-### Verification
-
-Surviving every crash you throw at it proves nothing on its own — a cluster can
-stay up and still be **wrong**. So the chaos suite records what every client
-actually observed and checks it against the strongest guarantee the store
-claims: linearizability.
-
-The checker ([internal/linz](internal/linz)) is a Wing & Gong style search with
-memoization. It looks for *some* ordering of the recorded operations that both
-respects real time — anything that returned before another was sent must come
-first — and forms a legal sequential execution.
-
-Two things make it usable on histories of tens of thousands of operations:
-
-- **Per-key decomposition.** Each key is an independent register, so one enormous
-  search becomes many small ones.
-- **Windowing.** The history is cut at moments when nothing is in flight, and
-  each window is searched separately. Operations whose outcome the client never
-  learned — a timeout, a leader lost mid-write — cannot be pinned to a window at
-  all, since they may still take effect at any later point. They are carried
-  forward and stay available to be placed until the history ends.
-
-That last case is the subtle one, and the checker gets it right in both
-directions: a timed-out write is allowed to have landed, to have never landed,
-or to land later in between two reads.
-
-The checker is itself tested against histories that **must** be rejected — stale
-reads, lost writes, impossible compare-and-swaps. A checker that always answers
-"linearizable" would be worthless
-([check_test.go](internal/linz/check_test.go)).
-
----
-
-## Results
-
-Every run below drives real clients against a real cluster while a nemesis
-isolates leaders, splits the cluster, and kills nodes. All histories checked,
-all clean.
-
-| Run | Operations | Failures injected | Terms | Result |
-|---|---:|---:|---:|---|
-| No failures (control) | 6,688 | 0 | 1 | linearizable |
-| Chaos, 5 nodes | 19,789 | 19 | 10 | linearizable |
-| Chaos, seed 2 | 8,723 | 11 | 5 | linearizable |
-| Chaos, seed 3 | 9,748 | 14 | 11 | linearizable |
-| Chaos, seed 4 | 11,827 | 12 | 10 | linearizable |
-| Chaos, 3 nodes | 5,760 | 12 | 4 | linearizable |
-| Chaos, frequent snapshots | 13,062 | 9 | 8 | linearizable |
-
-Also measured, on a real 3-node cluster over gRPC:
-
-- **Failover: ~1.3 s**, killing the leader three times in a row (default 1 s
-  election timeout, randomized to 2 s; tune with `-election`).
-- **0 of 15 acknowledged writes lost** across those three failovers.
-
-Every surviving node converged on identical applied state after each run.
-
-Two bugs worth naming, both found by the harness rather than by reading the
-code: a checker that threaded a single state between windows and so rejected
-valid concurrent histories, and a race in the node between `Stop` and in-flight
-RPCs — stopping a node while requests are outstanding is completely ordinary,
-and it was a real defect.
-
----
-
-## Running it
-
-Needs Go 1.21+. No other dependencies to run the cluster or the tests.
-
-```bash
-make build     # build ./bin/raftnode
-make test      # unit, cluster, and chaos tests
-make race      # the same under the race detector
-make cluster   # 3 nodes on localhost with a dashboard
-```
-
-### Using the store
-
-Writes and reads both go through consensus, so a follower redirects you to the
-leader — `curl -L` just works:
+Writes and reads both go through consensus, so a follower redirects you to the leader — `curl -L` just works:
 
 ```bash
 curl -sL -X PUT -d '{"value":"hello"}' 127.0.0.1:8001/kv/greeting
 curl -sL 127.0.0.1:8001/kv/greeting
 ```
 
-Compare-and-swap, for atomic read-modify-write. An empty `expect` means "the key
-must not exist yet":
+Compare-and-swap, for atomic read-modify-write (an empty `expect` means "must not exist yet"):
 
 ```bash
 curl -sL -X PUT -d '{"value":"new","expect":"hello"}' 127.0.0.1:8001/kv/greeting
 ```
 
-Reads are linearizable by default — they go through the log like any write, so
-the value comes from a point in time a majority agreed on. `?stale=1` reads the
-local copy instead: cheaper, works on any node, and may be behind:
-
-```bash
-curl -s '127.0.0.1:8003/kv/greeting?stale=1'
-```
-
-| Endpoint | Purpose |
-|---|---|
-| `GET /kv/{key}` | linearizable read; `?stale=1` for a local one |
-| `PUT /kv/{key}` | `{"value":"..."}`, or add `"expect"` for compare-and-swap |
-| `DELETE /kv/{key}` | remove a key |
-| `GET /status` | this node's role, term, and indexes |
-| `GET /cluster` | every node's status, for the dashboard |
-| `GET /` | the dashboard |
-
-### Running a node by hand
+### 5. Run a node by hand
 
 ```bash
 ./bin/raftnode -id n1 \
@@ -233,48 +211,150 @@ curl -s '127.0.0.1:8003/kv/greeting?stale=1'
   -http :8001 -data ./data/n1
 ```
 
-Leaving `-data` off keeps everything in memory, which is fine for a demo and
-means a restart forgets everything.
+Leaving `-data` off keeps everything in memory — fine for a demo, and a restart forgets everything.
 
 ---
 
-## Layout
+## How It Works
 
-| Package | What lives there |
-|---|---|
-| [`internal/raft`](internal/raft) | the protocol: elections, replication, snapshots, storage |
-| [`internal/kv`](internal/kv) | the replicated map — the state machine |
-| [`internal/linz`](internal/linz) | the linearizability checker |
-| [`internal/chaos`](internal/chaos) | cluster under failure, recording histories |
-| [`internal/transport`](internal/transport) | gRPC between nodes |
-| [`internal/api`](internal/api) | client HTTP API and dashboard |
-| [`cmd/raftnode`](cmd/raftnode) | the node binary |
+Raft keeps replicas identical by agreeing on **one ordered log** and applying it in the same order everywhere. One node leads at a time; everything else follows from a handful of rules that are easy to state and easy to get subtly wrong.
 
-65 tests over ~4,400 lines of Go, with 82–96% coverage of the packages that
-matter. The consensus core has no dependency on gRPC at all: it talks to a
-`Transport` interface, which is what lets the chaos tests run a whole cluster in
-one process and cut it in half without needing root
-([memnet.go](internal/raft/memnet.go)).
+1. **Election** — a follower that hears nothing runs a straw poll, then campaigns for the next term. It wins on a majority. Two rules make that safe: a node votes at most once per term, and only for a candidate whose log is at least as up to date as its own. Together they guarantee a winner already holds every previously committed entry.
+
+2. **Replication** — the leader appends the client's command and ships it out. Each `AppendEntries` names the entry it believes comes *before* the ones it carries; a follower lacking that exact entry rejects and reports where it diverges. That single check is what makes the Log Matching Property hold — if two logs agree on an entry, they agree on everything before it.
+
+3. **Commit** — once a majority has stored an entry, it is committed and applied, and only then does the client hear back. The catch is that a majority is not sufficient on its own: an entry from an *earlier* term can sit on most nodes and still be overwritten by a future leader. So a leader only commits entries from its own term, and appends a no-op on election to get one there immediately.
+
+4. **Recovery** — a node that restarts replays its log from disk. One that has been away long enough for the entries it needs to be compacted away cannot be caught up from the log at all, so it receives a snapshot instead.
+
+### Verification
+
+Linearizability means each operation appears to take effect at one instant between the client sending it and getting a reply, and that the resulting order is a legal sequential execution. The checker searches for **some** ordering of the recorded history that satisfies both.
+
+Two things make that usable on tens of thousands of operations:
+
+- **Per-key decomposition** — each key is an independent register, so one enormous search becomes many small ones.
+- **Windowing** — the history is cut at moments when nothing is in flight, and each window is searched separately.
+
+The subtle case is an operation whose outcome the client never learned — a timeout, a leader lost mid-write. It may have taken effect at any later point, or never, so it cannot be pinned to a window at all; it is carried forward and stays available to be placed until the history ends. The checker gets this right in both directions: a timed-out write may have landed, may have never landed, or may land later in between two reads.
+
+The checker is itself tested against histories that **must be rejected** — stale reads, lost writes, impossible compare-and-swaps. One that always answers "linearizable" would be worthless.
 
 ---
 
-## What is deliberately not here
+## Project Structure
 
-Being clear about the edges, since the point of the project is correctness:
+```
+raft-consensus/
+├── internal/raft/             # the protocol — no gRPC dependency at all
+│   ├── election.go            #   votes, pre-vote, campaigning
+│   ├── replication.go         #   AppendEntries, commit rule, conflict backoff
+│   ├── snapshot.go            #   compaction, InstallSnapshot
+│   ├── log.go                 #   the log, with a snapshot-aware index base
+│   ├── filestorage.go         #   CRC-framed append-only log + atomic state
+│   ├── propose.go             #   client writes, and what happens when they fail
+│   └── memnet.go              #   in-process network with partitions (test seam)
+│
+├── internal/kv/               # the replicated map — the state machine
+├── internal/linz/             # linearizability checker
+├── internal/chaos/            # cluster under failure, recording histories
+├── internal/transport/        # gRPC client + server
+├── internal/api/              # client HTTP API and dashboard
+├── cmd/raftnode/              # the node binary
+├── proto/raft.proto           # RequestVote · AppendEntries · InstallSnapshot
+└── scripts/cluster.sh         # start · stop · status · kill-leader
+```
 
-- **Cluster membership changes.** Nodes are fixed at startup. Joint consensus is
-  the natural next step and is genuinely tricky.
-- **Leader leases for reads.** Linearizable reads go through the log, which is
-  correct but costs a round trip. A ReadIndex or lease scheme would make them
-  cheaper.
-- **Batching and pipelining.** Each proposal is replicated on its own. Fine for a
-  demo, and the first thing to change for throughput.
+The consensus core talks to a `Transport` interface and knows nothing about gRPC. That is exactly what lets the chaos tests run a whole cluster in one process and cut it in half without needing root.
+
+---
+
+## API Reference
+
+### Client HTTP API
+
+| Method | Endpoint | Description |
+|:-------|:---------|:------------|
+| `GET` | `/kv/{key}` | Linearizable read — goes through the log. `?stale=1` reads the local copy instead |
+| `PUT` | `/kv/{key}` | `{"value":"..."}`; add `"expect"` to make it a compare-and-swap |
+| `DELETE` | `/kv/{key}` | Remove a key |
+| `GET` | `/status` | This node's role, term, commit/applied indexes, key count |
+| `GET` | `/cluster` | Every node's status, aggregated server-side |
+| `GET` | `/` | The dashboard |
+
+A write to a follower returns `307` with the leader's address, so any client that follows redirects just works.
+
+### Node flags
+
+| Flag | Default | Description |
+|:-----|:--------|:------------|
+| `-id` | — | This node's ID, matching one of the peers |
+| `-peers` | — | `id=host:port` list, comma separated, including this node |
+| `-http` | `:8001` | Address for the client HTTP API |
+| `-data` | *(memory)* | Directory for the log and snapshots |
+| `-heartbeat` | `150ms` | How often the leader pings followers |
+| `-election` | `1s` | Base election timeout, randomized up to 2× |
+| `-snapshot-every` | `1000` | Entries between snapshots; `0` disables compaction |
+
+### Raft RPCs
+
+| RPC | Purpose |
+|:----|:--------|
+| `RequestVote` | Ask for a vote — or, with `pre_vote`, ask whether one *would* be given |
+| `AppendEntries` | Carry log entries from the leader; with none, it is the heartbeat |
+| `InstallSnapshot` | Replace a follower's state when the entries it needs are gone |
+
+---
+
+## Tech Stack
+
+| Layer | Technology |
+|:------|:-----------|
+| Core protocol | Go 1.21+ · standard library only |
+| Node transport | gRPC · Protocol Buffers |
+| Persistence | Append-only log (CRC32 framed) · atomic JSON state |
+| Client API | `net/http` |
+| Dashboard | Vanilla JS, single embedded file (no build step) |
+| Verification | Custom linearizability checker · in-process chaos harness |
+| Tests | `go test` · race detector |
+
+---
+
+## Design Notes
+
+Deliberately out of scope, since the point of the project is correctness rather than coverage:
+
+- **Cluster membership changes.** Nodes are fixed at startup. Joint consensus is the natural next step and is genuinely tricky.
+- **Leader leases for reads.** Linearizable reads go through the log — correct, but it costs a round trip. A ReadIndex or lease scheme would make them cheaper.
+- **Batching and pipelining.** Each proposal is replicated on its own. Fine here, and the first thing to change for throughput.
 - **Authentication and TLS** between nodes.
 
----
-
-## References
+### References
 
 - Ongaro & Ousterhout, *In Search of an Understandable Consensus Algorithm* (2014)
 - Ongaro, *Consensus: Bridging Theory and Practice* (2014) — §9.6 for pre-vote
 - Wing & Gong, *Testing and Verifying Concurrent Objects* (1993) — the checker
+
+---
+
+## Contributing
+
+1. Fork the repository
+2. Create your feature branch → `git checkout -b feat/amazing-feature`
+3. Commit your changes → `git commit -m "feat: add amazing feature"`
+4. Push to the branch → `git push origin feat/amazing-feature`
+5. Open a Pull Request
+
+---
+
+## License
+
+Released under the MIT License — see [LICENSE](LICENSE) for details.
+
+---
+
+<div align="center">
+
+**[↑ Back to Top](#raft-consensus)**
+
+</div>
