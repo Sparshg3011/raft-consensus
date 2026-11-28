@@ -13,6 +13,12 @@
 
 [Features](#features) · [Architecture](#architecture) · [Results](#results) · [Quick Start](#quick-start) · [How It Works](#how-it-works) · [API Reference](#api-reference)
 
+<br>
+
+<img src="docs/demo.gif" alt="Killing the leader of a live 3-node cluster under write traffic: a new leader takes over in about a second and no acknowledged write is lost" width="860">
+
+<sub>Live recording of <code>make cluster</code> and the built-in dashboard, with a client writing keys the whole time.</sub>
+
 </div>
 
 ---
